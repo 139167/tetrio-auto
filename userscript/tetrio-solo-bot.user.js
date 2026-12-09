@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
 // @namespace    https://github.com/139167/tetrio-auto
-// @version      1.2.0
+// @version      1.3.0
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
@@ -68,7 +68,8 @@
     tickMs: 15,
     tapMs: 9,
     keyGapMs: 12,
-    useHold: false,
+    useHold: true,
+    holdDelayMs: 45,
   };
 
   const KEYS = {
@@ -689,6 +690,10 @@
     holes: 0,
     misses: 0,
     lastLanded: null,
+    holds: 0,
+    hold: null,
+    readMs: 0,
+    tickMs: 0,
     startedAt: 0,
     status: 'idle',
     lastError: null,
@@ -704,8 +709,8 @@
   };
 
   let busy = false;
-  let lastDropAt = 0;
-  let pendingDrop = false;
+  let dropPending = false;
+  let dropPendingCount = 0;
   let lastSolid = -1;
 
   const solidCount = (board) => {
@@ -792,6 +797,90 @@
     return false;
   };
 
+  /** Compress a BFS path: consecutive same-direction moves / rotations merge. */
+  const compressPath = (path) => {
+    const out = [];
+    for (const step of path || []) {
+      const last = out[out.length - 1];
+      if (step.move) {
+        if (last && last.move && Math.sign(last.move) === Math.sign(step.move)) last.move += step.move;
+        else out.push({ move: step.move });
+      } else if (step.rotate) {
+        if (last && last.rotate === step.rotate) last.count += 1;
+        else out.push({ rotate: step.rotate, count: 1 });
+      }
+    }
+    return out;
+  };
+
+  const tapMove = async (delta) => {
+    const n = Math.min(9, Math.abs(delta));
+    for (let i = 0; i < n; i += 1) await doTap(delta > 0 ? 'right' : 'left');
+    return n;
+  };
+
+  const tapRotateSteps = async (key, count) => {
+    for (let i = 0; i < count; i += 1) await doTap(key);
+    return count;
+  };
+
+  /**
+   * Read the hold slot by colour.
+   *
+   * The hold preview is a solid piece in one of the seven palette colours, so the
+   * colour alone identifies it — no shape fitting needed. The box sits just left
+   * of the playfield and is derived from the calibrated playfield rect.
+   */
+  const readHold = (cv, gl, rect) =>
+    new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        const size = Math.round(rect.width * 0.42);
+        const x = Math.max(0, Math.round(rect.x - size - rect.width * 0.05));
+        const y = Math.round(rect.y + rect.height * 0.01);
+        const w = Math.min(size, cv.width - x);
+        const h = Math.min(size, cv.height - y);
+        if (w < 8 || h < 8) return resolve(null);
+        const buf = new Uint8Array(w * h * 4);
+        try {
+          gl.readPixels(x, cv.height - y - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        } catch {
+          return resolve(null);
+        }
+
+        const counts = new Map();
+        for (let i = 0; i < buf.length; i += 4) {
+          const r = buf[i];
+          const g = buf[i + 1];
+          const b = buf[i + 2];
+          const mx = Math.max(r, g, b);
+          if (mx < 60 || mx - Math.min(r, g, b) < 45) continue;
+          const key = `${r},${g},${b}`;
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+        let bestKey = null;
+        let bestN = 0;
+        for (const [k, n] of counts) {
+          if (n > bestN) {
+            bestN = n;
+            bestKey = k;
+          }
+        }
+        if (!bestKey || bestN < 40) return resolve(null);
+
+        const [r, g, b] = bestKey.split(',').map(Number);
+        let bestName = null;
+        let bestD = Infinity;
+        for (const [id, colour] of Object.entries(settings.palette)) {
+          const d = (colour[0] - r) ** 2 + (colour[1] - g) ** 2 + (colour[2] - b) ** 2;
+          if (d < bestD) {
+            bestD = d;
+            bestName = NAMES[Number(id) - 1] || null;
+          }
+        }
+        resolve(bestD < 9000 ? bestName : null);
+      });
+    });
+
   const tick = async () => {
     if (!settings.enabled || busy) return;
     const cv = canvas();
@@ -805,14 +894,26 @@
     if (!rect) return;
 
     busy = true;
+    const started = performance.now();
     try {
-      const stable = await readStable(cv, gl, rect);
-      if (!stable) {
-        state.status = 'unstable frame';
+      const readStart = performance.now();
+      const board = await readBoard(cv, gl, rect);
+      state.readMs = Math.round(performance.now() - readStart);
+      if (!board) {
+        state.status = 'read failed';
         return;
       }
-      const board = stable.board;
       if (!state.startedAt) state.startedAt = performance.now();
+
+      // The previous hard drop may still be in the air. One compare replaces the
+      // old "poll the board until it changes" loop, which cost 100ms+ per piece.
+      if (dropPending) {
+        if (solidCount(board.solid) === dropPendingCount) {
+          state.status = 'waiting for lock';
+          return;
+        }
+        dropPending = false;
+      }
 
       const piece = identifyPiece(board.ghost);
       if (!piece) {
@@ -824,105 +925,74 @@
       const metrics = boardMetrics(settled);
       state.height = metrics.height;
       state.holes = metrics.holes;
+
       if (lastSolid >= 0) {
         const cleared = Math.max(0, Math.round((lastSolid + 4 - solidCount(settled)) / 10));
         if (cleared > 0) state.lines += cleared;
         lastSolid = -1;
       }
 
-      const action = chooseAction(settled, piece.name, null);
+      const hold = settings.useHold ? await readHold(cv, gl, rect) : null;
+      state.hold = hold;
+
+      const action = chooseAction(settled, piece.name, hold);
       if (!action) {
         state.status = 'no placement';
         return;
       }
 
-      const before = solidCount(settled);
-
-      const tapRotate = async (from, to) => {
-        const cw = (to - from + 4) % 4;
-        const dir = cw <= 2 ? 'rotateCW' : 'rotateCCW';
-        const steps = cw <= 2 ? cw : 4 - cw;
-        for (let i = 0; i < steps; i += 1) await doTap(dir);
-        return steps;
-      };
-      const tapMove = async (delta) => {
-        const n = Math.min(9, Math.abs(delta));
-        for (let i = 0; i < n; i += 1) await doTap(delta > 0 ? 'right' : 'left');
-        return n;
-      };
-
-      /**
-       * Nudge the live piece onto (rot, col) by measuring after every nudge.
-       *
-       * The critical detail: a screenshot taken right after a key press can still
-       * show the old frame. Blindly "correcting" against a stale read re-sends
-       * the same movement and the piece drifts further away every iteration —
-       * which is exactly how the board ended up full of holes. Reading, applying
-       * the *remaining* delta, and repeating is self-correcting.
-       */
-      const settle = async (target) => {
-        for (let i = 0; i < 6; i += 1) {
-          const st = await readState(cv, gl, rect);
-          if (!st || !st.piece || st.piece.name !== piece.name) return false;
-          const rotOk = st.piece.rot === target.rot;
-          const colOk = st.piece.col === target.col;
-          if (rotOk && colOk) return true;
-          if (!rotOk) await tapRotate(st.piece.rot, target.rot);
-          else await tapMove(target.col - st.piece.col);
-          await sleep(18);
-        }
-        return false;
-      };
+      if (action.useHold) {
+        state.status = `hold ${piece.name} → ${action.name}`;
+        await doTap('hold');
+        state.holds += 1;
+        state.hold = piece.name;
+        await sleep(settings.holdDelayMs);
+        return;
+      }
 
       state.status = `${piece.name}${action.spin ? ' T-SPIN' : ''} → r${action.rot} c${action.col}`;
 
-      let aligned;
-      if (action.spin) {
-        // Move in the current orientation, then rotate into the slot so the
-        // rotation is the last movement before the lock.
-        aligned = await settle({ rot: piece.rot, col: action.col });
-        await tapRotate(piece.rot, action.rot);
-        await sleep(20);
-      } else {
-        aligned = await settle({ rot: action.rot, col: action.col });
-      }
+      // While the piece is still at spawn the planner's own path is exact (it
+      // includes the kicks), so replay it instead of measuring after every key.
+      const atSpawn = piece.rot === 0 && piece.col === 3;
+      const path = atSpawn && action.path && action.path.length ? compressPath(action.path) : null;
 
-      if (!aligned) {
-        // Could not line it up: let it fall on its own instead of hard-dropping
-        // into the wrong column.
-        state.status = 'lost alignment';
-        return;
-      }
-
-      if (action.spin) state.spins += 1;
-      const finalState = await readState(cv, gl, rect);
-      if (!finalState || !finalState.piece) {
-        state.status = 'piece vanished before the drop';
-        return;
-      }
-      await doTap('hardDrop');
-      state.pieces += 1;
-      lastSolid = before;
-      const locked = await waitForLock(cv, gl, rect, before);
-      if (locked) {
-        const after = await readState(cv, gl, rect);
-        if (after) {
-          const settledAfter = after.settled || after.board.solid;
-          const fresh = [];
-          for (let i = 0; i < settledAfter.length; i += 1) {
-            if (settledAfter[i] && !settled[i]) fresh.push([i % COLS, Math.floor(i / COLS)]);
-          }
-          if (fresh.length === 4) {
-            const landedCol = Math.min(...fresh.map(([x]) => x));
-            state.lastLanded = landedCol;
-            if (landedCol !== action.col) state.misses += 1;
-          }
+      if (path) {
+        for (const step of path) {
+          if (step.move) await tapMove(step.move);
+          else await tapRotateSteps(step.rotate === 'cw' ? 'rotateCW' : 'rotateCCW', step.count);
         }
+      } else {
+        const cw = (action.rot - piece.rot + 4) % 4;
+        await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
+        await tapMove(action.col - piece.col);
       }
+
+      // Exactly one verification read, one bounded correction, then commit.
+      const check = await readBoard(cv, gl, rect);
+      const now = check && identifyPiece(check.ghost);
+      if (!now || now.name !== piece.name) {
+        state.status = 'piece vanished';
+        return;
+      }
+      if (now.col !== action.col) await tapMove(action.col - now.col);
+      if (now.rot !== action.rot) {
+        const cw = (action.rot - now.rot + 4) % 4;
+        await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
+      }
+
+      const before = solidCount(settled);
+      state.pieces += 1;
+      if (action.spin) state.spins += 1;
+      await doTap('hardDrop');
+      lastSolid = before;
+      dropPending = true;
+      dropPendingCount = before;
     } catch (err) {
       state.status = 'error';
       state.lastError = String(err && err.message ? err.message : err);
     } finally {
+      state.tickMs = Math.round(performance.now() - started);
       busy = false;
     }
   };
@@ -961,6 +1031,8 @@
       <div class="row"><span>t-spins</span><b id="tsb-spins">0</b></div>
       <div class="row"><span>stack / holes</span><b id="tsb-stack">0 / 0</b></div>
       <div class="row"><span>misplaced</span><b id="tsb-miss">0</b></div>
+      <div class="row"><span>hold</span><b id="tsb-hold">–</b></div>
+      <div class="row"><span>read / tick</span><b id="tsb-perf">0 / 0 ms</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
       <button id="tsb-calibrate">calibrate playfield (F3)</button>
@@ -981,6 +1053,8 @@
     panel.querySelector('#tsb-spins').textContent = String(s.spins);
     panel.querySelector('#tsb-stack').textContent = `${s.height} / ${s.holes}`;
     panel.querySelector('#tsb-miss').textContent = String(s.misses);
+    panel.querySelector('#tsb-hold').textContent = s.hold || '–';
+    panel.querySelector('#tsb-perf').textContent = `${s.readMs} / ${s.tickMs} ms`;
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
     button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
