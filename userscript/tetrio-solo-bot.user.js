@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
 // @namespace    https://github.com/139167/tetrio-auto
-// @version      1.3.0
+// @version      1.3.1
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
@@ -65,11 +65,11 @@
     outlineMin: 135,
     // fraction of the 1..4px inner ring that must be bright for a ghost cell
     outlineRatio: 0.35,
-    tickMs: 28,
-    tapMs: 9,
+    tickMs: 16,
+    tapMs: 12,
     keyGapMs: 12,
     useHold: true,
-    holdDelayMs: 45,
+    holdDelayMs: 30,
   };
 
   const KEYS = {
@@ -701,6 +701,8 @@
     hold: null,
     readMs: 0,
     tickMs: 0,
+    pieceMs: 0,
+    pieceStart: 0,
     startedAt: 0,
     status: 'idle',
     lastError: null,
@@ -755,7 +757,7 @@
       fireKey(code, keyCode, key, 'keydown');
       setTimeout(() => {
         fireKey(code, keyCode, key, 'keyup');
-        setTimeout(resolve, 3);
+        setTimeout(resolve, 1);
       }, settings.tapMs);
     });
 
@@ -956,8 +958,10 @@
       const piece = identifyPiece(board.ghost);
       if (!piece) {
         state.status = 'waiting for a piece';
+        state.pieceStart = 0;
         return;
       }
+      if (!state.pieceStart) state.pieceStart = performance.now();
 
       const settled = stripActivePiece(board.solid, piece);
       if (state.pieces === 0 && solidCount(settled) === 0) state.hold = null;
@@ -1027,7 +1031,7 @@
       // While the piece is still at spawn the planner's own path is exact (it
       // includes the kicks), so replay it instead of measuring after every key.
       const atSpawn = piece.rot === 0 && piece.col === 3;
-      const path = atSpawn && action.path && action.path.length ? compressPath(action.path) : null;
+      const path = action.spin && atSpawn && action.path && action.path.length ? compressPath(action.path) : null;
 
       if (path) {
         for (const step of path) {
@@ -1046,7 +1050,7 @@
       // being slammed into a column nobody asked for.
       let aligned = false;
       let confirmed = null;
-      for (let attempt = 0; attempt < 4; attempt += 1) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
         const check = await readBoard(cv, gl, rect);
         const now = check && identifyPiece(check.ghost);
         if (!now || now.name !== piece.name) {
@@ -1065,7 +1069,7 @@
           await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
         }
         if (!colOk) await tapMove(action.col - now.col);
-        await sleep(12);
+        await sleep(8);
       }
       if (!aligned) {
         state.misses += 1;
@@ -1086,6 +1090,10 @@
       state.pieces += 1;
       if (action.spin) state.spins += 1;
       await doTap('hardDrop');
+      if (state.pieceStart) {
+        state.pieceMs = Math.round(performance.now() - state.pieceStart);
+        state.pieceStart = 0;
+      }
       lastSolid = before;
       dropPending = true;
       dropPendingCount = before;
@@ -1135,6 +1143,7 @@
       <div class="row"><span>hold</span><b id="tsb-hold">–</b></div>
       <div class="row"><span>board errors</span><b id="tsb-err">0</b></div>
       <div class="row"><span>read / tick</span><b id="tsb-perf">0 / 0 ms</b></div>
+      <div class="row"><span>piece → drop</span><b id="tsb-pms">0 ms</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
       <button id="tsb-calibrate">calibrate playfield (F3)</button>
@@ -1158,6 +1167,7 @@
     panel.querySelector('#tsb-hold').textContent = s.hold || '–';
     panel.querySelector('#tsb-err').textContent = `${s.mismatches}${s.lastMismatch ? ` (${s.lastMismatch})` : ''}`;
     panel.querySelector('#tsb-perf').textContent = `${s.readMs} / ${s.tickMs} ms`;
+    panel.querySelector('#tsb-pms').textContent = `${s.pieceMs} ms`;
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
     button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
