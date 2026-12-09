@@ -88,8 +88,18 @@ the page: no Node, no CDP, no screenshots.
   *move → rotate → drop* so the rotation is the last movement before the lock,
   which is what TETR.IO requires for a spin to register.
 
-Measured on the live client (95 pieces/15 s window, ZEN): **≈340 pieces/min**,
-**0.43 lines per piece**, T-spins executed and counted in the panel.
+* **Stable-frame gate.** Every plan is made from two reads that agree. A single
+  read can catch a frame in the middle of a lock or a line clear; planning on
+  that frame drops a piece into a hole that does not exist.
+* **Self-correcting steering.** The bot never re-sends a movement it cannot see
+  yet. After each nudge it re-reads and applies only the *remaining* delta; if it
+  cannot line a piece up it lets it fall instead of hard-dropping it into the
+  wrong column.
+
+Measured on the live client (ZEN, 60 s): **151 pieces, 61 lines, stack height
+3–6, zero holes, ~150 pieces/min**, matching the headless simulation
+(`node scripts/simulate.js 2000` → 0.40 lines/piece, 0 top-outs, max height 8,
+max 4 holes).
 
 **Limits**
 

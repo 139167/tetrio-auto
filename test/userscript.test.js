@@ -155,8 +155,8 @@ describe('placement search', () => {
   });
 
   it('rewards a T-spin over the same board without one', () => {
-    const withSpin = engine.evaluate(stacked, 1, 4, true);
-    const without = engine.evaluate(stacked, 1, 4, false);
+    const withSpin = engine.evaluate(stacked, 1, 4, 4, true);
+    const without = engine.evaluate(stacked, 1, 4, 4, false);
     assert.ok(withSpin > without);
   });
 

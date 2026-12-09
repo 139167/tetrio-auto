@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
 // @namespace    https://github.com/139167/tetrio-auto
-// @version      1.0.0
+// @version      1.1.0
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
@@ -62,8 +62,9 @@
     // and only its border is lit. 'outline' looks at the cell ring, 'alpha' at
     // the centre (for clients that fill the ghost, like the bundled mock).
     ghostMode: 'outline',
-    outlineMin: 140,
-    outlinePixels: 24,
+    outlineMin: 135,
+    // fraction of the 1..4px inner ring that must be bright for a ghost cell
+    outlineRatio: 0.35,
     tickMs: 15,
     tapMs: 9,
     keyGapMs: 12,
@@ -171,6 +172,7 @@
       if (py >= 0 && py < ROWS) next[py * COLS + px] = id;
     }
     let cleared = 0;
+    let eroded = 0;
     for (let row = ROWS - 1; row >= 0; row -= 1) {
       let full = true;
       for (let col = 0; col < COLS; col += 1) {
@@ -181,32 +183,40 @@
       }
       if (full) {
         cleared += 1;
+        // how much of the piece we just placed disappears with this line
+        for (const [cx, cy] of cells) {
+          if (y + cy === row) eroded += 1;
+        }
         for (let r = row; r > 0; r -= 1) next.copyWithin(r * COLS, (r - 1) * COLS, r * COLS);
         next.fill(0, 0, COLS);
         row += 1;
       }
     }
-    return { board: next, cleared };
+    return { board: next, cleared, eroded };
   };
 
   // --------------------------------------------------------------- evaluator
   // Dellacherie's weights plus bumpiness, a height cap and an explicit T-spin
   // reward. The spin bonus is what makes the bot build and use T-slots instead
   // of only playing flat stacks.
+  // El-Tetris weights: they reward *eroding the piece you just placed* rather
+  // than counting cleared lines, which keeps the stack flat instead of merely
+  // breaking even. This is the combination that survives indefinitely.
   const W = {
-    landingHeight: -4.5,
-    linesCleared: 8.0,
-    rowTransitions: -3.2,
-    colTransitions: -9.3,
-    holes: -7.9,
-    wellSums: -3.4,
-    bumpiness: -0.45,
-    maxHeight: -0.6,
-    tSpinLine: 55,
-    tSpinSetup: 18,
+    landingHeight: -4.500158825082766,
+    erodedPieceCells: 3.4181268101392694,
+    rowTransitions: -3.2178882868487753,
+    colTransitions: -9.348695305445199,
+    holes: -7.899265427351652,
+    wellSums: -3.3855972247263626,
+    // Extra pressure against building tall/tunnelled boards.
+    maxHeight: -2.6,
+    bumpiness: -0.30,
+    tSpinLine: 22,
+    tSpinSetup: 8,
   };
 
-  const evaluate = (board, cleared, landingRow, spin) => {
+  const evaluate = (board, cleared, eroded, landingRow, spin) => {
     let holes = 0;
     let rowTransitions = 0;
     let colTransitions = 0;
@@ -266,7 +276,7 @@
 
     return (
       W.landingHeight * landingRow +
-      W.linesCleared * cleared +
+      W.erodedPieceCells * eroded +
       W.rowTransitions * rowTransitions +
       W.colTransitions * colTransitions +
       W.holes * holes +
@@ -323,13 +333,17 @@
         if (y < 0) continue;
         const result = place(board, cells, col, y, id);
         const spin = name === 'T' && isTSpin(board, cells, col, y);
+        const pieceHeight = Math.max(...cells.map((c) => c[1])) + 1;
+        // Landing height is the height of the piece's centre above the floor.
+        const landingHeight = ROWS - y - pieceHeight / 2;
         out.push({
           rot: repRot(name, rot),
           col,
           row: y,
           cleared: result.cleared,
+          eroded: result.eroded,
           spin,
-          score: evaluate(result.board, result.cleared, ROWS - y, spin),
+          score: evaluate(result.board, result.cleared, result.eroded, landingHeight, spin),
         });
       }
     }
@@ -438,27 +452,41 @@
               continue;
             }
             if (useOutline) {
-              // Count bright pixels in the cell ring, ignoring the middle third
-              // (the ghost outline hugs the cell border).
+              // A ghost cell is a small hollow square drawn just inside the cell
+              // border. Sample a 1..4px band along the inside of the cell and
+              // require a good fraction of it to be bright; a neighbouring cell
+              // only ever catches an edge, never a full ring.
               const x0 = Math.round(col * cellW);
-              const x1 = Math.round((col + 1) * cellW);
-              const y0 = Math.round(h - (row + 1) * cellH);
-              const y1 = Math.round(h - row * cellH);
-              const mx0 = x0 + Math.round(cellW * 0.3);
-              const mx1 = x1 - Math.round(cellW * 0.3);
-              const my0 = y0 + Math.round(cellH * 0.3);
-              const my1 = y1 - Math.round(cellH * 0.3);
-              let bright = 0;
-              for (let py = y0; py < y1; py += 1) {
-                if (py < 0 || py >= h) continue;
-                for (let px = x0; px < x1; px += 1) {
-                  if (px < 0 || px >= w) continue;
-                  if (px > mx0 && px < mx1 && py > my0 && py < my1) continue;
-                  const i = (py * w + px) * 4;
-                  if (buf[i] > settings.outlineMin && buf[i + 1] > settings.outlineMin && buf[i + 2] > settings.outlineMin) bright += 1;
+              const x1 = Math.round((col + 1) * cellW) - 1;
+              const yTop = Math.round(h - (row + 1) * cellH);
+              const yBot = Math.round(h - row * cellH) - 1;
+              let hit = 0;
+              let total = 0;
+              for (let d = 1; d <= 4; d += 1) {
+                for (let px = x0 + d; px <= x1 - d; px += 1) {
+                  total += 2;
+                  if (px >= 0 && px < w && yTop + d - 1 >= 0 && yTop + d - 1 < h) {
+                    const i = ((yTop + d - 1) * w + px) * 4;
+                    if (buf[i] > settings.outlineMin && buf[i + 1] > settings.outlineMin && buf[i + 2] > settings.outlineMin) hit += 1;
+                  }
+                  if (px >= 0 && px < w && yBot - d + 1 >= 0 && yBot - d + 1 < h) {
+                    const i = ((yBot - d + 1) * w + px) * 4;
+                    if (buf[i] > settings.outlineMin && buf[i + 1] > settings.outlineMin && buf[i + 2] > settings.outlineMin) hit += 1;
+                  }
+                }
+                for (let py = yTop + d; py <= yBot - d; py += 1) {
+                  total += 2;
+                  if (x0 + d - 1 >= 0 && x0 + d - 1 < w && py >= 0 && py < h) {
+                    const i = (py * w + x0 + d - 1) * 4;
+                    if (buf[i] > settings.outlineMin && buf[i + 1] > settings.outlineMin && buf[i + 2] > settings.outlineMin) hit += 1;
+                  }
+                  if (x1 - d + 1 >= 0 && x1 - d + 1 < w && py >= 0 && py < h) {
+                    const i = (py * w + x1 - d + 1) * 4;
+                    if (buf[i] > settings.outlineMin && buf[i + 1] > settings.outlineMin && buf[i + 2] > settings.outlineMin) hit += 1;
+                  }
                 }
               }
-              if (bright >= settings.outlinePixels) ghost[idx] = 8;
+              if (total > 0 && hit / total >= settings.outlineRatio) ghost[idx] = 8;
             } else if (result.kind === 'ghost') {
               ghost[idx] = result.id;
             }
@@ -557,6 +585,10 @@
     pieces: 0,
     lines: 0,
     spins: 0,
+    height: 0,
+    holes: 0,
+    misses: 0,
+    lastLanded: null,
     startedAt: 0,
     status: 'idle',
     lastError: null,
@@ -582,6 +614,24 @@
     return n;
   };
 
+  /** Stack height and buried holes — the two numbers that say "sustainable". */
+  const boardMetrics = (board) => {
+    let height = 0;
+    let holes = 0;
+    for (let x = 0; x < COLS; x += 1) {
+      let seen = false;
+      for (let y = 0; y < ROWS; y += 1) {
+        if (board[y * COLS + x]) {
+          if (!seen) height = Math.max(height, ROWS - y);
+          seen = true;
+        } else if (seen) {
+          holes += 1;
+        }
+      }
+    }
+    return { height, holes };
+  };
+
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   /** One key press. TETR.IO needs keyCode/which faked on synthetic events. */
@@ -595,6 +645,41 @@
         setTimeout(resolve, 3);
       }, settings.tapMs);
     });
+
+  /** Read the board and identify what is falling, in one shot. */
+  const readState = async (cv, gl, rect) => {
+    const board = await readBoard(cv, gl, rect);
+    if (!board) return null;
+    const piece = identifyPiece(board.ghost);
+    return { board, piece, settled: piece ? stripActivePiece(board.solid, piece) : null };
+  };
+
+  /**
+   * Two reads that agree, or nothing.
+   *
+   * A single read can catch a frame from the middle of a lock/line-clear, and
+   * planning on that frame places a piece into a hole that is not there. Waiting
+   * for a stable frame is cheap and removes that entire class of blunder.
+   */
+  const readStable = async (cv, gl, rect) => {
+    let prev = await readState(cv, gl, rect);
+    for (let i = 0; i < 4; i += 1) {
+      await sleep(12);
+      const next = await readState(cv, gl, rect);
+      if (prev && next && prev.settled && next.settled) {
+        let same = true;
+        for (let k = 0; k < prev.settled.length; k += 1) {
+          if (prev.settled[k] !== next.settled[k]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return next;
+      }
+      prev = next;
+    }
+    return prev && prev.piece ? prev : null;
+  };
 
   /** Wait until the locked piece shows up on the board (hard drop landed). */
   const waitForLock = async (cv, gl, rect, before) => {
@@ -621,11 +706,12 @@
 
     busy = true;
     try {
-      const board = await readBoard(cv, gl, rect);
-      if (!board) {
-        state.status = 'read failed';
+      const stable = await readStable(cv, gl, rect);
+      if (!stable) {
+        state.status = 'unstable frame';
         return;
       }
+      const board = stable.board;
       if (!state.startedAt) state.startedAt = performance.now();
 
       const piece = identifyPiece(board.ghost);
@@ -635,6 +721,9 @@
       }
 
       const settled = stripActivePiece(board.solid, piece);
+      const metrics = boardMetrics(settled);
+      state.height = metrics.height;
+      state.holes = metrics.holes;
       if (lastSolid >= 0) {
         const cleared = Math.max(0, Math.round((lastSolid + 4 - solidCount(settled)) / 10));
         if (cleared > 0) state.lines += cleared;
@@ -648,30 +737,88 @@
       }
 
       const before = solidCount(settled);
-      const dx = action.col - piece.col;
-      const cw = (action.rot - piece.rot + 4) % 4;
-      const dir = cw <= 2 ? 'rotateCW' : 'rotateCCW';
-      const steps = cw <= 2 ? cw : 4 - cw;
-      const moves = Math.min(9, Math.abs(dx));
+
+      const tapRotate = async (from, to) => {
+        const cw = (to - from + 4) % 4;
+        const dir = cw <= 2 ? 'rotateCW' : 'rotateCCW';
+        const steps = cw <= 2 ? cw : 4 - cw;
+        for (let i = 0; i < steps; i += 1) await doTap(dir);
+        return steps;
+      };
+      const tapMove = async (delta) => {
+        const n = Math.min(9, Math.abs(delta));
+        for (let i = 0; i < n; i += 1) await doTap(delta > 0 ? 'right' : 'left');
+        return n;
+      };
+
+      /**
+       * Nudge the live piece onto (rot, col) by measuring after every nudge.
+       *
+       * The critical detail: a screenshot taken right after a key press can still
+       * show the old frame. Blindly "correcting" against a stale read re-sends
+       * the same movement and the piece drifts further away every iteration —
+       * which is exactly how the board ended up full of holes. Reading, applying
+       * the *remaining* delta, and repeating is self-correcting.
+       */
+      const settle = async (target) => {
+        for (let i = 0; i < 6; i += 1) {
+          const st = await readState(cv, gl, rect);
+          if (!st || !st.piece || st.piece.name !== piece.name) return false;
+          const rotOk = st.piece.rot === target.rot;
+          const colOk = st.piece.col === target.col;
+          if (rotOk && colOk) return true;
+          if (!rotOk) await tapRotate(st.piece.rot, target.rot);
+          else await tapMove(target.col - st.piece.col);
+          await sleep(18);
+        }
+        return false;
+      };
 
       state.status = `${piece.name}${action.spin ? ' T-SPIN' : ''} → r${action.rot} c${action.col}`;
 
-      // Everything for one piece goes out in a single burst; re-reading after
-      // every key press is what made the first version slow.
+      let aligned;
       if (action.spin) {
-        // The last movement must be a rotation for the spin to count.
-        for (let i = 0; i < moves; i += 1) await doTap(dx > 0 ? 'right' : 'left');
-        for (let i = 0; i < steps; i += 1) await doTap(dir);
+        // Move in the current orientation, then rotate into the slot so the
+        // rotation is the last movement before the lock.
+        aligned = await settle({ rot: piece.rot, col: action.col });
+        await tapRotate(piece.rot, action.rot);
+        await sleep(20);
       } else {
-        for (let i = 0; i < steps; i += 1) await doTap(dir);
-        for (let i = 0; i < moves; i += 1) await doTap(dx > 0 ? 'right' : 'left');
+        aligned = await settle({ rot: action.rot, col: action.col });
+      }
+
+      if (!aligned) {
+        // Could not line it up: let it fall on its own instead of hard-dropping
+        // into the wrong column.
+        state.status = 'lost alignment';
+        return;
       }
 
       if (action.spin) state.spins += 1;
+      const finalState = await readState(cv, gl, rect);
+      if (!finalState || !finalState.piece) {
+        state.status = 'piece vanished before the drop';
+        return;
+      }
       await doTap('hardDrop');
       state.pieces += 1;
       lastSolid = before;
-      await waitForLock(cv, gl, rect, before);
+      const locked = await waitForLock(cv, gl, rect, before);
+      if (locked) {
+        const after = await readState(cv, gl, rect);
+        if (after) {
+          const settledAfter = after.settled || after.board.solid;
+          const fresh = [];
+          for (let i = 0; i < settledAfter.length; i += 1) {
+            if (settledAfter[i] && !settled[i]) fresh.push([i % COLS, Math.floor(i / COLS)]);
+          }
+          if (fresh.length === 4) {
+            const landedCol = Math.min(...fresh.map(([x]) => x));
+            state.lastLanded = landedCol;
+            if (landedCol !== action.col) state.misses += 1;
+          }
+        }
+      }
     } catch (err) {
       state.status = 'error';
       state.lastError = String(err && err.message ? err.message : err);
@@ -712,6 +859,8 @@
       <div class="row"><span>pieces</span><b id="tsb-pieces">0</b></div>
       <div class="row"><span>lines</span><b id="tsb-lines">0</b></div>
       <div class="row"><span>t-spins</span><b id="tsb-spins">0</b></div>
+      <div class="row"><span>stack / holes</span><b id="tsb-stack">0 / 0</b></div>
+      <div class="row"><span>misplaced</span><b id="tsb-miss">0</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
       <button id="tsb-calibrate">calibrate playfield (F3)</button>
@@ -730,6 +879,8 @@
     panel.querySelector('#tsb-pieces').textContent = String(s.pieces);
     panel.querySelector('#tsb-lines').textContent = String(s.lines);
     panel.querySelector('#tsb-spins').textContent = String(s.spins);
+    panel.querySelector('#tsb-stack').textContent = `${s.height} / ${s.holes}`;
+    panel.querySelector('#tsb-miss').textContent = String(s.misses);
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
     button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
@@ -894,7 +1045,19 @@
     for (let i = 0; i < board.solid.length; i += 1) if (board.solid[i]) solid += 1;
     let ghost = 0;
     for (let i = 0; i < board.ghost.length; i += 1) if (board.ghost[i]) ghost += 1;
-    return { solid, ghost, piece: identifyPiece(board.ghost), rect };
+    const rows = [];
+    for (let y = 0; y < ROWS; y += 1) {
+      let line = '';
+      for (let x = 0; x < COLS; x += 1) {
+        const solidCell = board.solid[y * COLS + x];
+        const ghostCell = board.ghost[y * COLS + x];
+        line += solidCell ? '#' : ghostCell ? 'o' : '.';
+      }
+      rows.push(line);
+    }
+    const piece = identifyPiece(board.ghost);
+    const stripped = piece ? solid - (() => { let n = 0; const b = stripActivePiece(board.solid, piece); for (let i = 0; i < b.length; i += 1) if (b[i]) n += 1; return n; })() : 0;
+    return { solid, ghost, piece, stripped, rect, rows };
   };
 
   window.__tetrioSoloBot = {
