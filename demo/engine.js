@@ -260,6 +260,14 @@
    *
    * @returns {Array<{rot, col, row, cleared, eroded, spin, score, path}>}
    */
+  /** Tallest column, in rows. */
+  const maxHeightOf = (board) => {
+    for (let y = 0; y < ROWS; y += 1) {
+      for (let x = 0; x < COLS; x += 1) if (board[y * COLS + x]) return ROWS - y;
+    }
+    return 0;
+  };
+
   const placements = (board, name) => {
     const id = NAMES.indexOf(name) + 1;
     const kicks = kickTable(name);

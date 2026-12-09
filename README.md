@@ -103,6 +103,14 @@ Mechanics reference: [Rotation System in TETR.IO](https://harddrop.com/wiki/Rota
 (SRS+ and the 180 kick table) and [TETR.IO on TetrisWiki](https://tetris.wiki/TETR.IO)
 (playfield 10×40, 5 next pieces, All-Mini+ as the default spin rule).
 
+* **The board is gravity-checked.** A settled block always hangs off the floor
+  through other blocks, so any cell that is not reachable from the bottom row is
+  a misread and is discarded. This removed the worst failure mode: the playfield
+  border bleeding into the top row and reading as a full row, which made the bot
+  believe it had topped out after one piece.
+* **Height guard.** Above 12 rows the planner refuses placements that make the
+  stack taller unless they clear a line — a tall board needs flattening, not two
+  more rows.
 * **The drop is gated on confirmation.** After moving/rotating, the bot reads the
   ghost back; the hard drop is only issued once the ghost shows the planned
   rotation *and* column. If it cannot line the piece up it is left to fall

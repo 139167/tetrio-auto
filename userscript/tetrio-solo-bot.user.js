@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
 // @namespace    https://github.com/139167/tetrio-auto
-// @version      1.3.1
+// @version      1.4.0
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
@@ -69,6 +69,8 @@
     tapMs: 12,
     keyGapMs: 12,
     useHold: true,
+    // experimental: read the NEXT queue to cross-check the ghost
+    useQueue: false,
     holdDelayMs: 30,
   };
 
@@ -364,6 +366,14 @@
    *
    * @returns {Array<{rot, col, row, cleared, eroded, spin, score, path}>}
    */
+  /** Tallest column, in rows. */
+  const maxHeightOf = (board) => {
+    for (let y = 0; y < ROWS; y += 1) {
+      for (let x = 0; x < COLS; x += 1) if (board[y * COLS + x]) return ROWS - y;
+    }
+    return 0;
+  };
+
   const placements = (board, name) => {
     const id = NAMES.indexOf(name) + 1;
     const kicks = kickTable(name);
@@ -454,10 +464,21 @@
   };
 
   const chooseAction = (board, name, hold) => {
-    const best = placements(board, name)[0];
+    const height = maxHeightOf(board);
+    const pick = (opts) => {
+      if (!opts.length) return null;
+      if (height < 12) return opts[0];
+      // Panic guard: once the stack is tall, refuse to make it taller unless the
+      // move clears a line. This is what stops a bad streak from becoming a
+      // top-out — a tall board needs flattening, not another two rows.
+      const safe = opts.filter((o) => o.cleared > 0 || o.maxHeight <= height);
+      return (safe.length ? safe : opts)[0];
+    };
+
+    let best = pick(placements(board, name));
     if (!best) return null;
     if (settings.useHold && hold && hold !== name) {
-      const alt = placements(board, hold)[0];
+      const alt = pick(placements(board, hold));
       if (alt && alt.score > best.score + 12) return { ...alt, name: hold, useHold: true };
     }
     return { ...best, name, useHold: false };
@@ -601,13 +622,14 @@
     });
 
   /** Fit the ghost silhouette to a piece, tolerating a few stray pixels. */
-  const identifyPiece = (ghost) => {
+  const identifyPiece = (ghost, onlyName) => {
     const cells = [];
     for (let y = 0; y < ROWS; y += 1) for (let x = 0; x < COLS; x += 1) if (ghost[y * COLS + x]) cells.push([x, y]);
     if (cells.length < 3) return null;
 
     let best = null;
     for (const name of NAMES) {
+      if (onlyName && name !== onlyName) continue;
       for (let rot = 0; rot < 4; rot += 1) {
         const shape = cellsFor(name, rot);
         for (let col = 0; col + widthOf(shape) <= COLS; col += 1) {
@@ -703,6 +725,10 @@
     tickMs: 0,
     pieceMs: 0,
     pieceStart: 0,
+    floating: 0,
+    expected: null,
+    ghostOverridden: 0,
+    nextRaw: null,
     startedAt: 0,
     status: 'idle',
     lastError: null,
@@ -827,6 +853,47 @@
     return n;
   };
 
+  /**
+   * Remove cells that cannot exist: a settled block always hangs off the floor
+   * through other blocks. A cell that is not reachable from the bottom row is a
+   * misread — usually the playfield border or the background art bleeding into
+   * the top row, which used to read as a full row and make the bot think it had
+   * topped out.
+   */
+  const dropFloating = (board) => {
+    const keep = new Uint8Array(board.length);
+    const stack = [];
+    for (let x = 0; x < COLS; x += 1) {
+      const idx = (ROWS - 1) * COLS + x;
+      if (board[idx]) {
+        keep[idx] = 1;
+        stack.push([x, ROWS - 1]);
+      }
+    }
+    while (stack.length) {
+      const [x, y] = stack.pop();
+      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
+        if (nx < 0 || nx >= COLS || ny < 0 || ny >= ROWS) continue;
+        const idx = ny * COLS + nx;
+        if (!board[idx] || keep[idx]) continue;
+        keep[idx] = 1;
+        stack.push([nx, ny]);
+      }
+    }
+    let removed = 0;
+    const out = new Uint8Array(board.length);
+    for (let i = 0; i < board.length; i += 1) {
+      if (board[i] && keep[i]) out[i] = board[i];
+      else if (board[i]) removed += 1;
+    }
+    return { board: out, removed };
+  };
+
+  const sameGrid = (a, b) => {
+    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  };
+
   /** Compress a BFS path: consecutive same-direction moves / rotations merge. */
   const compressPath = (path) => {
     const out = [];
@@ -861,6 +928,64 @@
    * colour alone identifies it — no shape fitting needed. The box sits just left
    * of the playfield and is derived from the calibrated playfield rect.
    */
+  /**
+   * Read the first NEXT preview.
+   *
+   * The previews are bright solid colours, so the colour identifies the piece.
+   * Knowing the next piece lets the bot (a) check that the ghost it just
+   * identified is plausible and (b) prefer the queue over the ghost when they
+   * disagree — the ghost can be partly hidden behind a tall stack, the queue
+   * never is.
+   */
+  const readNext = (cv, gl, rect) =>
+    new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        const x = Math.round(rect.x + rect.width * 1.08);
+        const y = Math.round(rect.y + rect.height * 0.02);
+        const w = Math.round(rect.width * 0.55);
+        const h = Math.round(rect.height * 0.16);
+        if (x < 0 || y < 0 || w < 8 || h < 8 || x + w > cv.width || y + h > cv.height) return resolve(null);
+        const buf = new Uint8Array(w * h * 4);
+        try {
+          gl.readPixels(x, cv.height - y - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        } catch {
+          return resolve(null);
+        }
+
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let n = 0;
+        for (let i = 0; i < buf.length; i += 4) {
+          const r = buf[i];
+          const g = buf[i + 1];
+          const b = buf[i + 2];
+          const mx = Math.max(r, g, b);
+          if (mx < 60 || mx - Math.min(r, g, b) < 45) continue;
+          sr += r;
+          sg += g;
+          sb += b;
+          n += 1;
+        }
+        if (n < 120) return resolve(null);
+
+        const mean = [sr / n, sg / n, sb / n];
+        const len = Math.hypot(...mean) || 1;
+        let bestName = null;
+        let bestCos = 0;
+        for (const [id, colour] of Object.entries(settings.palette)) {
+          const cLen = Math.hypot(...colour) || 1;
+          const cos = (mean[0] * colour[0] + mean[1] * colour[1] + mean[2] * colour[2]) / (len * cLen);
+          if (cos > bestCos) {
+            bestCos = cos;
+            bestName = NAMES[Number(id) - 1] || null;
+          }
+        }
+        state.nextRaw = { n, mean: mean.map((v) => Math.round(v)), cos: +bestCos.toFixed(4) };
+        resolve(bestCos >= 0.99 ? bestName : null);
+      });
+    });
+
   const readHold = (cv, gl, rect) =>
     new Promise((resolve) => {
       requestAnimationFrame(() => {
@@ -937,12 +1062,25 @@
     const started = performance.now();
     try {
       const readStart = performance.now();
-      const board = await readBoard(cv, gl, rect);
-      state.readMs = Math.round(performance.now() - readStart);
+      let board = await readBoard(cv, gl, rect);
       if (!board) {
         state.status = 'read failed';
         return;
       }
+      // A frame taken mid line-clear is a half-erased board. Require two reads
+      // that agree before believing it (speed is not the goal here).
+      for (let i = 0; i < 2; i += 1) {
+        await sleep(16);
+        const next = await readBoard(cv, gl, rect);
+        if (!next) break;
+        if (!sameGrid(board.solid, next.solid)) {
+          board = next;
+          continue;
+        }
+        board = next;
+        break;
+      }
+      state.readMs = Math.round(performance.now() - readStart);
       if (!state.startedAt) state.startedAt = performance.now();
 
       // The previous hard drop may still be in the air. One compare replaces the
@@ -955,7 +1093,17 @@
         dropPending = false;
       }
 
-      const piece = identifyPiece(board.ghost);
+      let piece = identifyPiece(board.ghost);
+      // The queue says which piece is about to spawn. If the ghost disagrees it
+      // is because the silhouette is partly hidden behind a tall stack, so trust
+      // the queue and refit the ghost restricted to that piece.
+      if (settings.useQueue && state.expected && (!piece || piece.name !== state.expected)) {
+        const forced = identifyPiece(board.ghost, state.expected);
+        if (forced) {
+          piece = forced;
+          state.ghostOverridden = (state.ghostOverridden || 0) + 1;
+        }
+      }
       if (!piece) {
         state.status = 'waiting for a piece';
         state.pieceStart = 0;
@@ -963,7 +1111,10 @@
       }
       if (!state.pieceStart) state.pieceStart = performance.now();
 
-      const settled = stripActivePiece(board.solid, piece);
+      const stripped = stripActivePiece(board.solid, piece);
+      const cleaned = dropFloating(stripped);
+      const settled = cleaned.board;
+      state.floating = cleaned.removed;
       if (state.pieces === 0 && solidCount(settled) === 0) state.hold = null;
 
       // Did the previous piece land exactly where it was aimed?
@@ -1077,6 +1228,13 @@
         return;
       }
 
+      // Read the queue *before* the drop: at this moment its first preview is
+      // exactly the piece that will spawn next.
+      if (settings.useQueue) {
+        const upcoming = await readNext(cv, gl, rect);
+        if (upcoming) state.expected = upcoming;
+      }
+
       const before = solidCount(settled);
       try {
         const landingRow = confirmed && typeof confirmed.row === 'number' ? confirmed.row : action.row;
@@ -1144,6 +1302,7 @@
       <div class="row"><span>board errors</span><b id="tsb-err">0</b></div>
       <div class="row"><span>read / tick</span><b id="tsb-perf">0 / 0 ms</b></div>
       <div class="row"><span>piece → drop</span><b id="tsb-pms">0 ms</b></div>
+      <div class="row"><span>orphan cells</span><b id="tsb-float">0</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
       <button id="tsb-calibrate">calibrate playfield (F3)</button>
@@ -1168,6 +1327,7 @@
     panel.querySelector('#tsb-err').textContent = `${s.mismatches}${s.lastMismatch ? ` (${s.lastMismatch})` : ''}`;
     panel.querySelector('#tsb-perf').textContent = `${s.readMs} / ${s.tickMs} ms`;
     panel.querySelector('#tsb-pms').textContent = `${s.pieceMs} ms`;
+    panel.querySelector('#tsb-float').textContent = String(s.floating);
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
     button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
