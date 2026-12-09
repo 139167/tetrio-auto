@@ -64,7 +64,8 @@
     ghostMode: 'outline',
     outlineMin: 140,
     outlinePixels: 24,
-    tickMs: 45,
+    tickMs: 15,
+    tapMs: 9,
     keyGapMs: 12,
     useHold: false,
   };
@@ -188,17 +189,24 @@
     return { board: next, cleared };
   };
 
-  // Dellacherie-style weights.
+  // --------------------------------------------------------------- evaluator
+  // Dellacherie's weights plus bumpiness, a height cap and an explicit T-spin
+  // reward. The spin bonus is what makes the bot build and use T-slots instead
+  // of only playing flat stacks.
   const W = {
     landingHeight: -4.5,
-    linesCleared: 7.0,
+    linesCleared: 8.0,
     rowTransitions: -3.2,
     colTransitions: -9.3,
     holes: -7.9,
     wellSums: -3.4,
+    bumpiness: -0.45,
+    maxHeight: -0.6,
+    tSpinLine: 55,
+    tSpinSetup: 18,
   };
 
-  const evaluate = (board, cleared, landingRow) => {
+  const evaluate = (board, cleared, landingRow, spin) => {
     let holes = 0;
     let rowTransitions = 0;
     let colTransitions = 0;
@@ -243,14 +251,65 @@
       }
     }
 
+    const heights = new Array(COLS).fill(0);
+    for (let x = 0; x < COLS; x += 1) {
+      for (let y = 0; y < ROWS; y += 1) {
+        if (at(x, y)) {
+          heights[x] = ROWS - y;
+          break;
+        }
+      }
+    }
+    let bumpiness = 0;
+    for (let x = 0; x + 1 < COLS; x += 1) bumpiness += Math.abs(heights[x] - heights[x + 1]);
+    const maxHeight = Math.max(...heights);
+
     return (
       W.landingHeight * landingRow +
       W.linesCleared * cleared +
       W.rowTransitions * rowTransitions +
       W.colTransitions * colTransitions +
       W.holes * holes +
-      W.wellSums * wellSums
+      W.wellSums * wellSums +
+      W.bumpiness * bumpiness +
+      W.maxHeight * maxHeight +
+      (spin ? (cleared > 0 ? W.tSpinLine * cleared : W.tSpinSetup) : 0)
     );
+  };
+
+  /**
+   * Classic 3-corner rule: three of the four corners around the T's 3x3 box are
+   * occupied (walls and floor count). TETR.IO requires this *and* a rotation as
+   * the last successful movement, which the executor guarantees by rotating
+   * last for spin placements.
+   */
+  /** The cell of a T that touches the other three (the centre of its 3x3 box). */
+  const tCentre = (cells) => {
+    for (const [x, y] of cells) {
+      let sameRow = 0;
+      let sameCol = 0;
+      for (const [ox, oy] of cells) {
+        if (ox === x && oy === y) continue;
+        if (oy === y) sameRow += 1;
+        else if (ox === x) sameCol += 1;
+      }
+      if ((sameRow === 2 && sameCol === 1) || (sameRow === 1 && sameCol === 2)) return [x, y];
+    }
+    return null;
+  };
+
+  const isTSpin = (board, cells, col, row) => {
+    const centre = tCentre(cells);
+    if (!centre) return false;
+    const cx = col + centre[0];
+    const cy = row + centre[1];
+    const filled = (x, y) => x < 0 || x >= COLS || y >= ROWS || (y >= 0 && !!board[y * COLS + x]);
+    let corners = 0;
+    if (filled(cx - 1, cy - 1)) corners += 1;
+    if (filled(cx + 1, cy - 1)) corners += 1;
+    if (filled(cx - 1, cy + 1)) corners += 1;
+    if (filled(cx + 1, cy + 1)) corners += 1;
+    return corners >= 3;
   };
 
   const placements = (board, name) => {
@@ -263,12 +322,14 @@
         const y = dropY(board, cells, col);
         if (y < 0) continue;
         const result = place(board, cells, col, y, id);
+        const spin = name === 'T' && isTSpin(board, cells, col, y);
         out.push({
           rot: repRot(name, rot),
           col,
           row: y,
           cleared: result.cleared,
-          score: evaluate(result.board, result.cleared, ROWS - y),
+          spin,
+          score: evaluate(result.board, result.cleared, ROWS - y, spin),
         });
       }
     }
@@ -495,6 +556,7 @@
     running: false,
     pieces: 0,
     lines: 0,
+    spins: 0,
     startedAt: 0,
     status: 'idle',
     lastError: null,
@@ -520,8 +582,33 @@
     return n;
   };
 
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** One key press. TETR.IO needs keyCode/which faked on synthetic events. */
+  const doTap = (action) =>
+    new Promise((resolve) => {
+      const [code, keyCode] = KEYS[action];
+      const key = code === 'Space' ? ' ' : code;
+      fireKey(code, keyCode, key, 'keydown');
+      setTimeout(() => {
+        fireKey(code, keyCode, key, 'keyup');
+        setTimeout(resolve, 3);
+      }, settings.tapMs);
+    });
+
+  /** Wait until the locked piece shows up on the board (hard drop landed). */
+  const waitForLock = async (cv, gl, rect, before) => {
+    const deadline = performance.now() + 500;
+    while (performance.now() < deadline) {
+      await sleep(12);
+      const board = await readBoard(cv, gl, rect);
+      if (board && solidCount(board.solid) !== before) return true;
+    }
+    return false;
+  };
+
   const tick = async () => {
-    if (!settings.enabled || state.running || busy) return;
+    if (!settings.enabled || busy) return;
     const cv = canvas();
     if (!cv) return;
     const gl = glContext(cv);
@@ -539,12 +626,6 @@
         state.status = 'read failed';
         return;
       }
-
-      if (pendingDrop) {
-        if (Date.now() - lastDropAt < 250) return;
-        pendingDrop = false;
-      }
-
       if (!state.startedAt) state.startedAt = performance.now();
 
       const piece = identifyPiece(board.ghost);
@@ -559,35 +640,38 @@
         if (cleared > 0) state.lines += cleared;
         lastSolid = -1;
       }
+
       const action = chooseAction(settled, piece.name, null);
       if (!action) {
         state.status = 'no placement';
         return;
       }
 
-      state.status = `playing ${piece.name} → r${action.rot} c${action.col}`;
-      state.running = true;
-      try {
-        if (piece.rot !== action.rot) {
-          const cw = (action.rot - piece.rot + 4) % 4;
-          const steps = cw <= 2 ? cw : 4 - cw;
-          tapMany(cw <= 2 ? 'rotateCW' : 'rotateCCW', steps);
-          return;
-        }
-        if (piece.col !== action.col) {
-          const dx = action.col - piece.col;
-          const n = Math.min(6, Math.abs(dx));
-          tapMany(dx > 0 ? 'right' : 'left', n);
-          return;
-        }
-        tap('hardDrop');
-        state.pieces += 1;
-        lastDropAt = Date.now();
-        lastSolid = solidCount(settled);
-        pendingDrop = true;
-      } finally {
-        state.running = false;
+      const before = solidCount(settled);
+      const dx = action.col - piece.col;
+      const cw = (action.rot - piece.rot + 4) % 4;
+      const dir = cw <= 2 ? 'rotateCW' : 'rotateCCW';
+      const steps = cw <= 2 ? cw : 4 - cw;
+      const moves = Math.min(9, Math.abs(dx));
+
+      state.status = `${piece.name}${action.spin ? ' T-SPIN' : ''} → r${action.rot} c${action.col}`;
+
+      // Everything for one piece goes out in a single burst; re-reading after
+      // every key press is what made the first version slow.
+      if (action.spin) {
+        // The last movement must be a rotation for the spin to count.
+        for (let i = 0; i < moves; i += 1) await doTap(dx > 0 ? 'right' : 'left');
+        for (let i = 0; i < steps; i += 1) await doTap(dir);
+      } else {
+        for (let i = 0; i < steps; i += 1) await doTap(dir);
+        for (let i = 0; i < moves; i += 1) await doTap(dx > 0 ? 'right' : 'left');
       }
+
+      if (action.spin) state.spins += 1;
+      await doTap('hardDrop');
+      state.pieces += 1;
+      lastSolid = before;
+      await waitForLock(cv, gl, rect, before);
     } catch (err) {
       state.status = 'error';
       state.lastError = String(err && err.message ? err.message : err);
@@ -627,6 +711,7 @@
       <div class="row"><span>status</span><b id="tsb-status">idle</b></div>
       <div class="row"><span>pieces</span><b id="tsb-pieces">0</b></div>
       <div class="row"><span>lines</span><b id="tsb-lines">0</b></div>
+      <div class="row"><span>t-spins</span><b id="tsb-spins">0</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
       <button id="tsb-calibrate">calibrate playfield (F3)</button>
@@ -644,6 +729,7 @@
     panel.querySelector('#tsb-status').textContent = s.status;
     panel.querySelector('#tsb-pieces').textContent = String(s.pieces);
     panel.querySelector('#tsb-lines').textContent = String(s.lines);
+    panel.querySelector('#tsb-spins').textContent = String(s.spins);
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
     button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
@@ -817,6 +903,7 @@
     toggle,
     probe,
     applyVisualSettings,
+    engine: { placements, chooseAction, evaluate, isTSpin, cellsFor, repRot, place, dropY, emptyBoard },
     startCalibration,
     get rect() {
       return startRect();

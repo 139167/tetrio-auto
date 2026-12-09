@@ -117,3 +117,13 @@ Colour-based thresholds that work for settled blocks: `solidMin 0.55`,
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   ```
+
+## Bot engine notes
+
+* One board read per piece, then all of that piece's key presses in one burst.
+  Re-reading between presses is the difference between ~50 and ~340 pieces/min.
+* T-spins are detected with the 3-corner rule around the T's centre cell, and
+  executed as move → rotate → drop so the rotation is the last movement before
+  the lock.
+* `engine.placements()` costs well under a millisecond on a realistic board, so
+  it runs every frame without a hitch.

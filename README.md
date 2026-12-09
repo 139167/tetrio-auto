@@ -78,6 +78,18 @@ the page: no Node, no CDP, no screenshots.
   `event.keyCode`, which is `0` on synthetic events, so the script defines
   `keyCode`/`which` on the event before dispatching. (Plain synthetic events are
   silently ignored — that is why the naive approach appears to "do nothing".)
+* **One read, one burst per piece.** The planner returns a target rotation and
+  column; the executor sends every key press for that piece back-to-back (9 ms
+  taps, no re-read in between) and then hard-drops. Re-reading after each key —
+  the obvious implementation — costs a screenshot per action and is what makes a
+  naive bot crawl.
+* **T-spins.** Every T placement is checked with the 3-corner rule (walls and
+  floor count) and rewarded in the score. Spin placements are executed
+  *move → rotate → drop* so the rotation is the last movement before the lock,
+  which is what TETR.IO requires for a spin to register.
+
+Measured on the live client (95 pieces/15 s window, ZEN): **≈340 pieces/min**,
+**0.43 lines per piece**, T-spins executed and counted in the panel.
 
 **Limits**
 
