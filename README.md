@@ -39,6 +39,55 @@ screenshot ──► vision ──────────► state ────
   frame, a wall kick or an early lock can never desynchronise the bot, and game
   over → restart is just another tick.
 
+## Userscript (Tampermonkey) — the in-browser bot
+
+`userscript/tetrio-solo-bot.user.js` is the whole bot in one file. It runs inside
+the page: no Node, no CDP, no screenshots.
+
+![The userscript playing ZEN on the real client](docs/userscript-demo.png)
+
+**Install**
+
+1. Install [Tampermonkey] (or Violentmonkey) in your browser.
+2. Tampermonkey → *Create a new script* → paste the contents of
+   [`userscript/tetrio-solo-bot.user.js`](userscript/tetrio-solo-bot.user.js) → save.
+3. Open <https://tetr.io/>, log in, enter a solo mode (**ZEN** is the most
+   reliable), and start playing.
+4. Click **apply visual settings** in the bot panel. It sets TETR.IO's own
+   sliders to a machine-readable state: board opacity 1, grid 0, ghost 1.
+   *Grid lines are as bright as the ghost outline, so they must be off.*
+5. Click **calibrate playfield** (F3) and drag a box around the 10×20 playfield.
+   The box is stored in `localStorage`, so you only do this once per window size.
+6. Press **F2**. The panel shows the piece it is playing and the pieces/minute.
+
+**Hotkeys** — `F2` start/stop, `F3` calibrate, `F4` reset statistics.
+
+**How it works, in-page**
+
+* The playfield is a WebGL canvas (`#pixi`). The page can re-obtain that exact
+  context with `canvas.getContext('webgl2')` and read it with `gl.readPixels()` —
+  but only inside a `requestAnimationFrame` callback, because the drawing buffer
+  is cleared when the frame is composited.
+* Cells are classified with `observed = a·pieceColour + (1−a)·background`:
+  settled blocks are a≈1, empty cells a≈0.
+* TETR.IO draws the ghost as a **hollow outline**, so its cell centres are dark
+  and colour sampling cannot see it. The script counts bright pixels in each
+  cell's ring instead, which yields exactly four ghost cells — and the *shape* of
+  those cells identifies the piece and its column.
+* Input is synthesised `KeyboardEvent`s. TETR.IO reads the legacy
+  `event.keyCode`, which is `0` on synthetic events, so the script defines
+  `keyCode`/`which` on the event before dispatching. (Plain synthetic events are
+  silently ignored — that is why the naive approach appears to "do nothing".)
+
+**Limits**
+
+* Solo only. ZEN runs forever; for 40 LINES / BLITZ you still have to restart
+  the next run yourself (the results screen is not automated).
+* If a future client build fills the ghost instead of outlining it, set
+  `ghostMode: 'alpha'` in the bot's settings (F3 panel / localStorage).
+* Any overlay that is drawn *above* the playfield (the "40" watermark in 40
+  LINES, for example) pollutes the ghost channel. ZEN has none.
+
 ## Quick start (no account, no browser setup)
 
 ```bash

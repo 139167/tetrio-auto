@@ -1,0 +1,825 @@
+// ==UserScript==
+// @name         TETR.IO Solo Bot
+// @namespace    https://github.com/139167/tetrio-auto
+// @version      1.0.0
+// @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
+// @author       MMiter
+// @match        https://tetr.io/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+/*
+ * How it works
+ * ------------
+ * 1. TETR.IO renders the playfield into the `#pixi` WebGL canvas. The WebGL
+ *    context can be re-obtained from the canvas (`getContext` returns the very
+ *    context PIXI created), so the board can be read with `gl.readPixels()`.
+ *    Reading works only inside a `requestAnimationFrame` callback, because the
+ *    drawing buffer is cleared when the frame is composited.
+ * 2. Every cell is classified with an alpha model: observed = a*pieceColour +
+ *    (1-a)*background. Settled blocks have a≈1, the ghost silhouette has a≈0.2,
+ *    empty cells a≈0.
+ * 3. The ghost is a silhouette of the falling piece, so its *shape* identifies
+ *    the piece and its column. The AI enumerates every rotation × column, drops
+ *    the piece, clears lines and scores the board (Dellacherie heuristics).
+ * 4. Input is synthesised as KeyboardEvents. TETR.IO reads the legacy
+ *    `event.keyCode`, which is 0 on synthetic events, so it is defined
+ *    explicitly on the event object before dispatch.
+ *
+ * Hotkeys:  F2 = start/stop the bot     F3 = calibrate playfield
+ *           F4 = reset statistics
+ */
+
+(function tetrioSoloBot() {
+  'use strict';
+
+  if (window.__tetrioSoloBot) return;
+
+  // ---------------------------------------------------------------- settings
+  const LS = 'tetrioSoloBot:';
+
+  const DEFAULTS = {
+    enabled: false,
+    // Playfield box in CSS pixels. null = auto-detect from the canvas layout.
+    rect: null,
+    // Measured from the live client with the default skin (see docs/tetrio-notes.md).
+    palette: {
+      1: [82, 206, 172], // I
+      2: [102, 82, 206], // J
+      3: [206, 129, 82], // L
+      4: [206, 197, 82], // O
+      5: [128, 206, 82], // S
+      6: [195, 82, 206], // T
+      7: [206, 82, 89], // Z
+      8: [128, 128, 128], // garbage
+    },
+    background: [0, 0, 0],
+    solidMin: 0.55,
+    ghostMin: 0.08,
+    maxResidual: 30,
+    // TETR.IO draws the ghost as a hollow outline, so a cell's centre is empty
+    // and only its border is lit. 'outline' looks at the cell ring, 'alpha' at
+    // the centre (for clients that fill the ghost, like the bundled mock).
+    ghostMode: 'outline',
+    outlineMin: 140,
+    outlinePixels: 24,
+    tickMs: 45,
+    keyGapMs: 12,
+    useHold: false,
+  };
+
+  const KEYS = {
+    left: ['ArrowLeft', 37],
+    right: ['ArrowRight', 39],
+    softDrop: ['ArrowDown', 40],
+    hardDrop: ['Space', 32],
+    rotateCW: ['ArrowUp', 38],
+    rotateCCW: ['KeyZ', 90],
+    hold: ['KeyC', 67],
+  };
+
+  const load = (key, fallback) => {
+    try {
+      const raw = localStorage.getItem(LS + key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  };
+  const save = (key, value) => {
+    try {
+      localStorage.setItem(LS + key, JSON.stringify(value));
+    } catch {
+      /* private mode */
+    }
+  };
+
+  const settings = {
+    ...DEFAULTS,
+    enabled: load('enabled', DEFAULTS.enabled),
+    rect: load('rect', DEFAULTS.rect),
+    palette: load('palette', DEFAULTS.palette),
+    background: load('background', DEFAULTS.background),
+  };
+
+  // ------------------------------------------------------------------ pieces
+  const COLS = 10;
+  const ROWS = 20;
+  const NAMES = ['I', 'J', 'L', 'O', 'S', 'T', 'Z'];
+  const SPAWN = {
+    I: [[0, 1], [1, 1], [2, 1], [3, 1]],
+    J: [[0, 0], [0, 1], [1, 1], [2, 1]],
+    L: [[2, 0], [0, 1], [1, 1], [2, 1]],
+    O: [[1, 0], [2, 0], [1, 1], [2, 1]],
+    S: [[1, 0], [2, 0], [0, 1], [1, 1]],
+    T: [[1, 0], [0, 1], [1, 1], [2, 1]],
+    Z: [[0, 0], [1, 0], [1, 1], [2, 1]],
+  };
+
+  const normalise = (cells) => {
+    const minX = Math.min(...cells.map((c) => c[0]));
+    const minY = Math.min(...cells.map((c) => c[1]));
+    return cells.map(([x, y]) => [x - minX, y - minY]).sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  };
+  const rotateCW = (cells) => normalise(cells.map(([x, y]) => [3 - y, x]));
+  const shapeKey = (cells) => cells.map(([x, y]) => `${x},${y}`).join(';');
+
+  const ROTATIONS = {};
+  const REPRESENTATIVE = {};
+  const SHAPE_INDEX = new Map();
+  for (const name of NAMES) {
+    const states = [normalise(SPAWN[name])];
+    for (let i = 1; i < 4; i += 1) states.push(rotateCW(states[i - 1]));
+    ROTATIONS[name] = states;
+    REPRESENTATIVE[name] = states.map((s, rot) => {
+      const k = shapeKey(s);
+      if (!SHAPE_INDEX.has(k)) SHAPE_INDEX.set(k, rot);
+      return SHAPE_INDEX.get(k);
+    });
+  }
+  const cellsFor = (name, rot) => ROTATIONS[name][((rot % 4) + 4) % 4];
+  const repRot = (name, rot) => REPRESENTATIVE[name][((rot % 4) + 4) % 4];
+  const widthOf = (cells) => Math.max(...cells.map((c) => c[0])) + 1;
+
+  // ------------------------------------------------------------------- board
+  const emptyBoard = () => new Uint8Array(COLS * ROWS);
+
+  const collides = (board, cells, x, y) => {
+    for (const [cx, cy] of cells) {
+      const px = x + cx;
+      const py = y + cy;
+      if (px < 0 || px >= COLS || py >= ROWS) return true;
+      if (py >= 0 && board[py * COLS + px]) return true;
+    }
+    return false;
+  };
+
+  const dropY = (board, cells, x) => {
+    if (collides(board, cells, x, 0)) return -1;
+    let y = 0;
+    while (!collides(board, cells, x, y + 1)) y += 1;
+    return y;
+  };
+
+  const place = (board, cells, x, y, id) => {
+    const next = Uint8Array.from(board);
+    for (const [cx, cy] of cells) {
+      const px = x + cx;
+      const py = y + cy;
+      if (py >= 0 && py < ROWS) next[py * COLS + px] = id;
+    }
+    let cleared = 0;
+    for (let row = ROWS - 1; row >= 0; row -= 1) {
+      let full = true;
+      for (let col = 0; col < COLS; col += 1) {
+        if (!next[row * COLS + col]) {
+          full = false;
+          break;
+        }
+      }
+      if (full) {
+        cleared += 1;
+        for (let r = row; r > 0; r -= 1) next.copyWithin(r * COLS, (r - 1) * COLS, r * COLS);
+        next.fill(0, 0, COLS);
+        row += 1;
+      }
+    }
+    return { board: next, cleared };
+  };
+
+  // Dellacherie-style weights.
+  const W = {
+    landingHeight: -4.5,
+    linesCleared: 7.0,
+    rowTransitions: -3.2,
+    colTransitions: -9.3,
+    holes: -7.9,
+    wellSums: -3.4,
+  };
+
+  const evaluate = (board, cleared, landingRow) => {
+    let holes = 0;
+    let rowTransitions = 0;
+    let colTransitions = 0;
+    let wellSums = 0;
+    const at = (x, y) => (y < 0 || y >= ROWS || x < 0 || x >= COLS ? 0 : board[y * COLS + x] ? 1 : 0);
+
+    for (let y = 0; y < ROWS; y += 1) {
+      let prev = 1;
+      for (let x = 0; x < COLS; x += 1) {
+        const cur = at(x, y);
+        if (cur !== prev) rowTransitions += 1;
+        prev = cur;
+      }
+      if (prev !== 1) rowTransitions += 1;
+    }
+
+    for (let x = 0; x < COLS; x += 1) {
+      let prev = 0;
+      let seenBlock = false;
+      for (let y = 0; y < ROWS; y += 1) {
+        const cur = at(x, y);
+        if (cur !== prev) colTransitions += 1;
+        if (cur) seenBlock = true;
+        else if (seenBlock) holes += 1;
+        prev = cur;
+      }
+      if (prev !== 1) colTransitions += 1;
+    }
+
+    for (let x = 0; x < COLS; x += 1) {
+      let depth = 0;
+      for (let y = 0; y < ROWS; y += 1) {
+        const empty = !at(x, y);
+        const leftFilled = x === 0 ? true : !!at(x - 1, y);
+        const rightFilled = x === COLS - 1 ? true : !!at(x + 1, y);
+        if (empty && leftFilled && rightFilled) {
+          depth += 1;
+          wellSums += depth;
+        } else {
+          depth = 0;
+        }
+      }
+    }
+
+    return (
+      W.landingHeight * landingRow +
+      W.linesCleared * cleared +
+      W.rowTransitions * rowTransitions +
+      W.colTransitions * colTransitions +
+      W.holes * holes +
+      W.wellSums * wellSums
+    );
+  };
+
+  const placements = (board, name) => {
+    const id = NAMES.indexOf(name) + 1;
+    const out = [];
+    for (let rot = 0; rot < 4; rot += 1) {
+      const cells = cellsFor(name, rot);
+      const w = widthOf(cells);
+      for (let col = 0; col <= COLS - w; col += 1) {
+        const y = dropY(board, cells, col);
+        if (y < 0) continue;
+        const result = place(board, cells, col, y, id);
+        out.push({
+          rot: repRot(name, rot),
+          col,
+          row: y,
+          cleared: result.cleared,
+          score: evaluate(result.board, result.cleared, ROWS - y),
+        });
+      }
+    }
+    out.sort((a, b) => b.score - a.score || a.col - b.col || a.rot - b.rot);
+    return out;
+  };
+
+  const chooseAction = (board, name, hold) => {
+    const best = placements(board, name)[0];
+    if (!best) return null;
+    if (settings.useHold && hold && hold !== name) {
+      const alt = placements(board, hold)[0];
+      if (alt && alt.score > best.score + 12) return { ...alt, name: hold, useHold: true };
+    }
+    return { ...best, name, useHold: false };
+  };
+
+  // ------------------------------------------------------------------ vision
+  const canvas = () => document.querySelector('canvas#pixi') || [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0];
+
+  const glContext = (cv) => {
+    try {
+      return cv.getContext('webgl2') || cv.getContext('webgl') || null;
+    } catch {
+      return null;
+    }
+  };
+
+  const classifyColor = (r, g, b) => {
+    const bg = settings.background;
+    let best = { kind: 'empty', id: 0, alpha: 0, residual: Infinity };
+    for (const [id, color] of Object.entries(settings.palette)) {
+      let num = 0;
+      let den = 0;
+      for (let i = 0; i < 3; i += 1) {
+        const c = color[i] - bg[i];
+        num += ([r, g, b][i] - bg[i]) * c;
+        den += c * c;
+      }
+      let alpha = den > 0 ? num / den : 0;
+      alpha = Math.min(1, Math.max(0, alpha));
+      let sq = 0;
+      for (let i = 0; i < 3; i += 1) {
+        const predicted = bg[i] + alpha * (color[i] - bg[i]);
+        sq += ([r, g, b][i] - predicted) ** 2;
+      }
+      const residual = Math.sqrt(sq / 3);
+      if (residual < best.residual - 1e-6 || (Math.abs(residual - best.residual) <= 1e-6 && alpha > best.alpha)) {
+        const kind =
+          residual > settings.maxResidual ? 'empty' : alpha >= settings.solidMin ? 'solid' : alpha >= settings.ghostMin ? 'ghost' : 'empty';
+        best = { kind, id: kind === 'empty' ? 0 : Number(id), alpha, residual };
+      }
+    }
+    return best;
+  };
+
+  /** Read the playfield. Must run inside rAF (the GL buffer is cleared on composite). */
+  const readBoard = (cv, gl, rect) =>
+    new Promise((resolve) => {
+      if (!gl) return resolve(null);
+      requestAnimationFrame(() => {
+        const { x, y, width, height } = rect;
+        const w = Math.max(1, Math.round(width));
+        const h = Math.max(1, Math.round(height));
+        const glY = cv.height - Math.round(y) - h;
+        const buf = new Uint8Array(w * h * 4);
+        try {
+          gl.readPixels(Math.round(x), glY, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        } catch {
+          return resolve(null);
+        }
+
+        const solid = new Uint8Array(COLS * ROWS);
+        const ghost = new Uint8Array(COLS * ROWS);
+        const useOutline = settings.ghostMode === 'outline';
+        const cellW = w / COLS;
+        const cellH = h / ROWS;
+        const radius = Math.max(1, Math.floor(Math.min(cellW, cellH) * 0.16));
+
+        for (let row = 0; row < ROWS; row += 1) {
+          for (let col = 0; col < COLS; col += 1) {
+            const cx = Math.round((col + 0.5) * cellW);
+            // buffer rows are bottom-up
+            const cy = Math.round(h - (row + 0.5) * cellH);
+            let sr = 0;
+            let sg = 0;
+            let sb = 0;
+            let n = 0;
+            for (let dy = -radius; dy <= radius; dy += 1) {
+              for (let dx = -radius; dx <= radius; dx += 1) {
+                const px = cx + dx;
+                const py = cy + dy;
+                if (px < 0 || px >= w || py < 0 || py >= h) continue;
+                const i = (py * w + px) * 4;
+                sr += buf[i];
+                sg += buf[i + 1];
+                sb += buf[i + 2];
+                n += 1;
+              }
+            }
+            if (!n) continue;
+            const result = classifyColor(sr / n, sg / n, sb / n);
+            const idx = row * COLS + col;
+            if (result.kind === 'solid') {
+              solid[idx] = result.id;
+              continue;
+            }
+            if (useOutline) {
+              // Count bright pixels in the cell ring, ignoring the middle third
+              // (the ghost outline hugs the cell border).
+              const x0 = Math.round(col * cellW);
+              const x1 = Math.round((col + 1) * cellW);
+              const y0 = Math.round(h - (row + 1) * cellH);
+              const y1 = Math.round(h - row * cellH);
+              const mx0 = x0 + Math.round(cellW * 0.3);
+              const mx1 = x1 - Math.round(cellW * 0.3);
+              const my0 = y0 + Math.round(cellH * 0.3);
+              const my1 = y1 - Math.round(cellH * 0.3);
+              let bright = 0;
+              for (let py = y0; py < y1; py += 1) {
+                if (py < 0 || py >= h) continue;
+                for (let px = x0; px < x1; px += 1) {
+                  if (px < 0 || px >= w) continue;
+                  if (px > mx0 && px < mx1 && py > my0 && py < my1) continue;
+                  const i = (py * w + px) * 4;
+                  if (buf[i] > settings.outlineMin && buf[i + 1] > settings.outlineMin && buf[i + 2] > settings.outlineMin) bright += 1;
+                }
+              }
+              if (bright >= settings.outlinePixels) ghost[idx] = 8;
+            } else if (result.kind === 'ghost') {
+              ghost[idx] = result.id;
+            }
+          }
+        }
+        resolve({ solid, ghost });
+      });
+    });
+
+  /** Fit the ghost silhouette to a piece, tolerating a few stray pixels. */
+  const identifyPiece = (ghost) => {
+    const cells = [];
+    for (let y = 0; y < ROWS; y += 1) for (let x = 0; x < COLS; x += 1) if (ghost[y * COLS + x]) cells.push([x, y]);
+    if (cells.length < 3) return null;
+
+    let best = null;
+    for (const name of NAMES) {
+      for (let rot = 0; rot < 4; rot += 1) {
+        const shape = cellsFor(name, rot);
+        for (let col = 0; col + widthOf(shape) <= COLS; col += 1) {
+          for (let top = 0; top < ROWS; top += 1) {
+            let matched = 0;
+            const used = new Set();
+            for (const [cx, cy] of shape) {
+              const x = col + cx;
+              const y = top + cy;
+              if (y >= ROWS) continue;
+              if (ghost[y * COLS + x]) {
+                matched += 1;
+                used.add(y * COLS + x);
+              }
+            }
+            if (matched < 3) continue;
+            const extras = cells.length - used.size;
+            const score = matched - 0.5 * extras;
+            if (!best || score > best.score) best = { name, rot: repRot(name, rot), col, matched, extras, score };
+          }
+        }
+      }
+    }
+    return best && best.matched >= 3 ? best : null;
+  };
+
+  /** The active piece is opaque: find the topmost exact shape match at the ghost column. */
+  const stripActivePiece = (solid, piece) => {
+    const board = Uint8Array.from(solid);
+    const shape = cellsFor(piece.name, piece.rot);
+    const id = NAMES.indexOf(piece.name) + 1;
+    outer: for (let y = 0; y < ROWS; y += 1) {
+      for (const [cx, cy] of shape) {
+        const px = piece.col + cx;
+        const py = y + cy;
+        if (px < 0 || px >= COLS || py >= ROWS || solid[py * COLS + px] !== id) continue outer;
+      }
+      for (const [cx, cy] of shape) board[(y + cy) * COLS + (piece.col + cx)] = 0;
+      return board;
+    }
+    return board;
+  };
+
+  // ------------------------------------------------------------------- input
+  const fireKey = (code, keyCode, key, type) => {
+    const event = new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true, composed: true });
+    // TETR.IO reads the legacy keyCode; synthetic events report 0 unless we force it.
+    Object.defineProperty(event, 'keyCode', { get: () => keyCode });
+    Object.defineProperty(event, 'which', { get: () => keyCode });
+    document.body.dispatchEvent(event);
+  };
+
+  const tap = (action) => {
+    const [code, keyCode] = KEYS[action];
+    fireKey(code, keyCode, code === 'Space' ? ' ' : code, 'keydown');
+    setTimeout(() => fireKey(code, keyCode, code === 'Space' ? ' ' : code, 'keyup'), settings.keyGapMs);
+  };
+
+  const tapMany = (action, count) => {
+    for (let i = 0; i < count; i += 1) setTimeout(() => tap(action), i * (settings.keyGapMs + 4));
+  };
+
+  // ------------------------------------------------------------------ layout
+  /**
+   * Default guess: the playfield is a 1:2 box, vertically centred, taking ~51%
+   * of the window height. Users can calibrate precisely with F3.
+   */
+  const guessRect = (cv) => {
+    const height = Math.round(cv.height * 0.511);
+    const width = Math.round(height / 2);
+    return { x: Math.round((cv.width - width) / 2), y: Math.round((cv.height - height) / 2), width, height };
+  };
+
+  const startRect = () => settings.rect || (canvas() ? guessRect(canvas()) : null);
+
+  // --------------------------------------------------------------- main loop
+  const state = {
+    running: false,
+    pieces: 0,
+    lines: 0,
+    startedAt: 0,
+    status: 'idle',
+    lastError: null,
+  };
+
+  const stats = () => {
+    const seconds = Math.max(0.001, (performance.now() - state.startedAt) / 1000);
+    return {
+      ...state,
+      rect: startRect(),
+      ppm: state.startedAt ? (state.pieces / seconds) * 60 : 0,
+    };
+  };
+
+  let busy = false;
+  let lastDropAt = 0;
+  let pendingDrop = false;
+  let lastSolid = -1;
+
+  const solidCount = (board) => {
+    let n = 0;
+    for (let i = 0; i < board.length; i += 1) if (board[i]) n += 1;
+    return n;
+  };
+
+  const tick = async () => {
+    if (!settings.enabled || state.running || busy) return;
+    const cv = canvas();
+    if (!cv) return;
+    const gl = glContext(cv);
+    if (!gl) {
+      state.status = 'no webgl';
+      return;
+    }
+    const rect = startRect();
+    if (!rect) return;
+
+    busy = true;
+    try {
+      const board = await readBoard(cv, gl, rect);
+      if (!board) {
+        state.status = 'read failed';
+        return;
+      }
+
+      if (pendingDrop) {
+        if (Date.now() - lastDropAt < 250) return;
+        pendingDrop = false;
+      }
+
+      if (!state.startedAt) state.startedAt = performance.now();
+
+      const piece = identifyPiece(board.ghost);
+      if (!piece) {
+        state.status = 'waiting for a piece';
+        return;
+      }
+
+      const settled = stripActivePiece(board.solid, piece);
+      if (lastSolid >= 0) {
+        const cleared = Math.max(0, Math.round((lastSolid + 4 - solidCount(settled)) / 10));
+        if (cleared > 0) state.lines += cleared;
+        lastSolid = -1;
+      }
+      const action = chooseAction(settled, piece.name, null);
+      if (!action) {
+        state.status = 'no placement';
+        return;
+      }
+
+      state.status = `playing ${piece.name} → r${action.rot} c${action.col}`;
+      state.running = true;
+      try {
+        if (piece.rot !== action.rot) {
+          const cw = (action.rot - piece.rot + 4) % 4;
+          const steps = cw <= 2 ? cw : 4 - cw;
+          tapMany(cw <= 2 ? 'rotateCW' : 'rotateCCW', steps);
+          return;
+        }
+        if (piece.col !== action.col) {
+          const dx = action.col - piece.col;
+          const n = Math.min(6, Math.abs(dx));
+          tapMany(dx > 0 ? 'right' : 'left', n);
+          return;
+        }
+        tap('hardDrop');
+        state.pieces += 1;
+        lastDropAt = Date.now();
+        lastSolid = solidCount(settled);
+        pendingDrop = true;
+      } finally {
+        state.running = false;
+      }
+    } catch (err) {
+      state.status = 'error';
+      state.lastError = String(err && err.message ? err.message : err);
+    } finally {
+      busy = false;
+    }
+  };
+
+  // --------------------------------------------------------------------- UI
+  let panel;
+  let calibration;
+
+  const style = document.createElement('style');
+  style.textContent = `
+    #tsb-panel{position:fixed;right:12px;bottom:12px;z-index:2147483646;font:12px/1.5 ui-monospace,Menlo,monospace;
+      background:rgba(10,10,18,.92);color:#dfe3f0;border:1px solid #2b2b45;border-radius:8px;padding:10px 12px;
+      min-width:210px;box-shadow:0 6px 22px rgba(0,0,0,.5);user-select:none}
+    #tsb-panel h1{margin:0 0 6px;font-size:12px;letter-spacing:.12em;color:#8b8fb0;font-weight:600}
+    #tsb-panel .row{display:flex;justify-content:space-between;gap:10px}
+    #tsb-panel button{margin-top:8px;width:100%;padding:6px 8px;border-radius:5px;border:1px solid #3a3a5c;
+      background:#1b1b2c;color:#dfe3f0;font:inherit;cursor:pointer}
+    #tsb-panel button:hover{background:#25253c}
+    #tsb-panel .on{background:#1f4d33;border-color:#2f7a4f}
+    #tsb-cal{position:fixed;inset:0;z-index:2147483645;display:none;cursor:crosshair;background:rgba(0,0,0,.35)}
+    #tsb-cal .box{position:absolute;border:2px solid #7fd1ff;background:rgba(127,209,255,.12);display:none}
+    #tsb-cal .hint{position:fixed;left:50%;top:16px;transform:translateX(-50%);color:#cfe8ff;
+      font:13px ui-monospace,monospace;background:rgba(0,0,0,.7);padding:6px 12px;border-radius:6px}
+  `;
+  document.head ? document.head.appendChild(style) : document.addEventListener('DOMContentLoaded', () => document.head.appendChild(style), { once: true });
+
+  const ensurePanel = () => {
+    if (panel || !document.body) return;
+    panel = document.createElement('div');
+    panel.id = 'tsb-panel';
+    panel.innerHTML = `
+      <h1>TETR.IO SOLO BOT</h1>
+      <div class="row"><span>status</span><b id="tsb-status">idle</b></div>
+      <div class="row"><span>pieces</span><b id="tsb-pieces">0</b></div>
+      <div class="row"><span>lines</span><b id="tsb-lines">0</b></div>
+      <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
+      <button id="tsb-toggle">start (F2)</button>
+      <button id="tsb-calibrate">calibrate playfield (F3)</button>
+      <button id="tsb-visual">apply visual settings</button>
+    `;
+    document.body.appendChild(panel);
+    panel.querySelector('#tsb-toggle').addEventListener('click', toggle);
+    panel.querySelector('#tsb-calibrate').addEventListener('click', startCalibration);
+    panel.querySelector('#tsb-visual').addEventListener('click', applyVisualSettings);
+  };
+
+  const refreshPanel = () => {
+    if (!panel) return;
+    const s = stats();
+    panel.querySelector('#tsb-status').textContent = s.status;
+    panel.querySelector('#tsb-pieces').textContent = String(s.pieces);
+    panel.querySelector('#tsb-lines').textContent = String(s.lines);
+    panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
+    const button = panel.querySelector('#tsb-toggle');
+    button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
+    button.classList.toggle('on', settings.enabled);
+  };
+
+  function toggle() {
+    settings.enabled = !settings.enabled;
+    save('enabled', settings.enabled);
+    if (settings.enabled) {
+      state.startedAt = performance.now();
+      state.pieces = 0;
+      state.lines = 0;
+      state.status = 'starting';
+    } else {
+      state.status = 'stopped';
+    }
+    refreshPanel();
+  }
+
+  /**
+   * The bot reads the board with pixels, so the client must render it plainly:
+   * opaque board, no grid lines (they are as bright as the ghost outline), and a
+   * strong ghost. These are TETR.IO's own CONFIG sliders.
+   */
+  function applyVisualSettings() {
+    const set = (id, value) => {
+      const el = document.querySelector('#' + id);
+      if (!el) return false;
+      el.value = String(value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    };
+    const ok = [
+      set('video_boardopacity', 1),
+      set('video_gridopacity', 0),
+      set('video_shadowopacity', 1),
+    ].filter(Boolean).length;
+    state.status = ok ? 'visual settings applied' : 'open CONFIG first, then retry';
+    refreshPanel();
+  }
+
+  function startCalibration() {
+    if (calibration) {
+      calibration.remove();
+      calibration = null;
+      return;
+    }
+    calibration = document.createElement('div');
+    calibration.id = 'tsb-cal';
+    calibration.innerHTML = '<div class="box"></div><div class="hint">drag a box around the 10x20 playfield · Esc to cancel</div>';
+    document.body.appendChild(calibration);
+    calibration.style.display = 'block';
+    const box = calibration.querySelector('.box');
+
+    let sx = 0;
+    let sy = 0;
+    let dragging = false;
+    const onDown = (e) => {
+      dragging = true;
+      sx = e.clientX;
+      sy = e.clientY;
+      box.style.display = 'block';
+      box.style.left = `${sx}px`;
+      box.style.top = `${sy}px`;
+      box.style.width = '0px';
+      box.style.height = '0px';
+    };
+    const onMove = (e) => {
+      if (!dragging) return;
+      const x = Math.min(sx, e.clientX);
+      const y = Math.min(sy, e.clientY);
+      const w = Math.abs(e.clientX - sx);
+      const h = Math.abs(e.clientY - sy);
+      box.style.left = `${x}px`;
+      box.style.top = `${y}px`;
+      box.style.width = `${w}px`;
+      box.style.height = `${h}px`;
+    };
+    const finish = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const x = Math.min(sx, e.clientX);
+      const y = Math.min(sy, e.clientY);
+      const w = Math.abs(e.clientX - sx);
+      const h = Math.abs(e.clientY - sy);
+      if (w > 40 && h > 80) {
+        // Snap to the canvas coordinate space (the canvas may be offset/scaled).
+        const cv = canvas();
+        const scaleX = cv ? cv.width / cv.clientWidth : 1;
+        const scaleY = cv ? cv.height / cv.clientHeight : 1;
+        const rect = { x: Math.round(x * scaleX), y: Math.round(y * scaleY), width: Math.round(w * scaleX), height: Math.round(h * scaleY) };
+        settings.rect = rect;
+        save('rect', rect);
+        state.status = `calibrated ${rect.width}x${rect.height}`;
+      }
+      cleanup();
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') cleanup();
+    };
+    const cleanup = () => {
+      calibration.removeEventListener('mousedown', onDown);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', finish);
+      window.removeEventListener('keydown', onKey, true);
+      if (calibration) calibration.remove();
+      calibration = null;
+      refreshPanel();
+    };
+
+    calibration.addEventListener('mousedown', onDown);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', finish);
+    window.addEventListener('keydown', onKey, true);
+  }
+
+  // ---------------------------------------------------------------- hotkeys
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        toggle();
+      } else if (e.key === 'F3') {
+        e.preventDefault();
+        startCalibration();
+      } else if (e.key === 'F4') {
+        e.preventDefault();
+        state.startedAt = performance.now();
+        state.pieces = 0;
+        refreshPanel();
+      }
+    },
+    true,
+  );
+
+  // ------------------------------------------------------------------- boot
+  const boot = () => {
+    ensurePanel();
+    refreshPanel();
+    setInterval(() => {
+      tick();
+      refreshPanel();
+    }, settings.tickMs);
+  };
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+  else boot();
+
+  // Exposed for debugging and for the automated end-to-end test.
+  /** Read the board once, for troubleshooting: ghost/solid cell counts. */
+  const probe = async () => {
+    const cv = canvas();
+    const gl = cv && glContext(cv);
+    const rect = startRect();
+    if (!cv || !gl || !rect) return { error: 'no canvas/webgl/rect' };
+    const board = await readBoard(cv, gl, rect);
+    if (!board) return { error: 'read failed' };
+    let solid = 0;
+    for (let i = 0; i < board.solid.length; i += 1) if (board.solid[i]) solid += 1;
+    let ghost = 0;
+    for (let i = 0; i < board.ghost.length; i += 1) if (board.ghost[i]) ghost += 1;
+    return { solid, ghost, piece: identifyPiece(board.ghost), rect };
+  };
+
+  window.__tetrioSoloBot = {
+    settings,
+    stats,
+    toggle,
+    probe,
+    applyVisualSettings,
+    startCalibration,
+    get rect() {
+      return startRect();
+    },
+  };
+})();

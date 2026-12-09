@@ -56,6 +56,7 @@ export const DEFAULT_CONFIG = {
   loop: {
     pollMs: 45,
     afterActionMs: 20,
+    actionSettleMs: 250,
     lockTimeoutMs: 600,
     maxMovesPerTick: 6,
     gameOverDetectMs: 1500,

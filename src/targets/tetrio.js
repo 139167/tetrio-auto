@@ -62,15 +62,45 @@ async function findPlayfield(page, config) {
   });
 }
 
-async function clickFirst(page, selectors) {
+async function clickFirst(page, selectors, delayMs = 0) {
   for (const selector of selectors || []) {
     const locator = page.locator(selector).first();
     if ((await locator.count()) > 0) {
-      await locator.click({ timeout: 3_000 }).catch(() => {});
+      await locator.click({ timeout: 3_000, force: true }).catch(() => {});
+      if (delayMs) await page.waitForTimeout(delayMs);
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Click a selector until it is gone. Menus animate, buttons re-appear, and one
+ * click can land while the screen is still sliding in — clicking until the
+ * element disappears is the only reliable "the mode actually started" signal.
+ */
+async function clickUntilGone(page, selector, attempts = 5, delayMs = 1_800) {
+  for (let i = 0; i < attempts; i += 1) {
+    const locator = page.locator(selector).first();
+    if ((await locator.count()) === 0) return true;
+    const visible = await locator.isVisible().catch(() => false);
+    if (!visible) return true;
+    await locator.click({ timeout: 5_000, force: true }).catch(() => {});
+    await page.waitForTimeout(delayMs);
+  }
+  return false;
+}
+
+async function clickAll(page, selectors, delayMs = 1_200) {
+  for (const selector of selectors || []) {
+    const locator = page.locator(selector).first();
+    if ((await locator.count()) === 0) continue;
+    // Menus animate in; clicking before the target is on screen silently misses.
+    await locator.waitFor({ state: 'visible', timeout: 15_000 }).catch(() => {});
+    await locator.hover({ timeout: 3_000 }).catch(() => {});
+    await locator.click({ timeout: 5_000, force: true }).catch(() => {});
+    await page.waitForTimeout(delayMs);
+  }
 }
 
 export const tetrioTarget = {
@@ -101,7 +131,11 @@ export const tetrioTarget = {
   async start(page, config) {
     const s = config.target.start || {};
     if (s.keys?.length) for (const key of s.keys) await page.keyboard.press(key);
-    await clickFirst(page, s.click);
+    const clicks = s.click || [];
+    if (clicks.length) {
+      await clickAll(page, clicks.slice(0, -1), s.clickDelayMs ?? 1_500);
+      await clickUntilGone(page, clicks[clicks.length - 1], s.startAttempts ?? 5, s.clickDelayMs ?? 1_800);
+    }
     if (s.delayMs) await page.waitForTimeout(s.delayMs);
   },
 
@@ -124,7 +158,7 @@ export const tetrioTarget = {
    */
   async restart(page, config) {
     const r = config.target.restart || {};
-    await clickFirst(page, r.click);
+    await clickAll(page, r.click, r.clickDelayMs ?? 1_200);
     for (const key of r.keys || []) await page.keyboard.press(key);
     if (r.delayMs) await page.waitForTimeout(r.delayMs);
   },

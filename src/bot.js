@@ -143,11 +143,16 @@ export async function runBot({ page, target, config, log, signal }) {
         continue;
       }
 
+      log.debug(
+        `piece ${piece.name} rot${piece.rot} col${piece.col} -> rot${action.rot} col${action.col} (hold ${holdName || '-'})`,
+      );
+
       if (action.useHold) {
         log.debug(`hold ${piece.name}, play ${action.name}`);
+        const before = { name: piece.name, rot: piece.rot, col: piece.col };
         await input.holdPiece();
         stats.holds += 1;
-        await sleep(loop.afterActionMs);
+        await waitForPiece(readFrame, before, loop.actionSettleMs, cols, rows);
         continue;
       }
 
@@ -155,7 +160,7 @@ export async function runBot({ page, target, config, log, signal }) {
         const delta = rotationDelta(piece.rot, action.rot);
         log.debug(`rotate ${delta.dir} x${delta.steps}`);
         await input.rotate(delta.dir, delta.steps);
-        await sleep(loop.afterActionMs);
+        await waitForPiece(readFrame, { name: piece.name, rot: piece.rot, col: piece.col }, loop.actionSettleMs, cols, rows);
         continue;
       }
 
@@ -164,7 +169,7 @@ export async function runBot({ page, target, config, log, signal }) {
         if (Math.abs(dx) > loop.maxMovesPerTick) dx = Math.sign(dx) * loop.maxMovesPerTick;
         log.debug(`move ${dx}`);
         await input.move(dx, { mode: moveMode });
-        await sleep(loop.afterActionMs);
+        await waitForPiece(readFrame, { name: piece.name, rot: piece.rot, col: piece.col }, loop.actionSettleMs, cols, rows);
         continue;
       }
 
@@ -191,9 +196,11 @@ export async function runBot({ page, target, config, log, signal }) {
     // No piece on screen: either between two pieces, or the game is over.
     if (!noPieceSince) noPieceSince = now;
     const waitingFor = now - noPieceSince;
+    // Only trust the pixel heuristic inside a game we have actually played:
+    // menus are full of coloured boxes and would look like a topped-out stack.
     const looksOver =
       state === 'gameover' ||
-      (waitingFor > loop.gameOverDetectMs && analysis.counts.solid > loop.gameOverMinBlocks);
+      (seenPieceThisGame && waitingFor > loop.gameOverDetectMs && analysis.counts.solid > loop.gameOverMinBlocks);
 
     if (looksOver && now - lastRestartAt > loop.restartCooldownMs) {
       const ended = seenPieceThisGame;
@@ -244,6 +251,29 @@ export async function runBot({ page, target, config, log, signal }) {
   }
 
   return { ...stats, stoppedAt: Date.now() };
+}
+
+/**
+ * Wait until an action shows up on screen.
+ *
+ * Screenshots lag the renderer by a frame or two; without this, a bot that
+ * rotates as fast as it can screenshot can spin a piece forever because every
+ * frame it sees is the one from before its own input.
+ */
+async function waitForPiece(readFrame, before, timeoutMs, cols, rows, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(intervalMs);
+    try {
+      const board = await readFrame();
+      const next = analyse({ solid: board.solid, ghost: board.ghost, cols, rows }).piece;
+      if (!next) return null;
+      if (next.name !== before.name || next.rot !== before.rot || next.col !== before.col) return next;
+    } catch {
+      // keep waiting
+    }
+  }
+  return null;
 }
 
 async function waitForBoardChange(readFrame, beforeSig, timeoutMs, intervalMs = 25) {
