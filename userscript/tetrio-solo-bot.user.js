@@ -106,6 +106,7 @@
     background: load('background', DEFAULTS.background),
   };
 
+  // #region engine
   // ------------------------------------------------------------------ pieces
   const COLS = 10;
   const ROWS = 20;
@@ -461,6 +462,8 @@
     }
     return { ...best, name, useHold: false };
   };
+
+  // #endregion engine
 
   // ------------------------------------------------------------------ vision
   const canvas = () => document.querySelector('canvas#pixi') || [...document.querySelectorAll('canvas')].sort((a, b) => b.width * b.height - a.width * a.height)[0];

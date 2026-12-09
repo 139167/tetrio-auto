@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>TETR.IO bot — engine demo</title>
+    <style>
+      :root {
+        --bg: #0b0b12;
+        --panel: #12121c;
+        --line: #26263c;
+        --text: #dfe3f0;
+        --dim: #8b8fb0;
+        --accent: #7fd1ff;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+        font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+      header { display: flex; align-items: baseline; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+      header h1 { margin: 0; font-size: 14px; letter-spacing: .16em; color: var(--accent); font-weight: 600; }
+      header span { color: var(--dim); font-size: 12px; }
+      main { display: flex; gap: 24px; padding: 20px; align-items: flex-start; }
+      canvas { display: block; background: #101018; border: 1px solid var(--line); border-radius: 4px; }
+      aside { display: flex; flex-direction: column; gap: 14px; width: 300px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+      .card h2 { margin: 0 0 8px; font-size: 11px; letter-spacing: .14em; color: var(--dim); font-weight: 600; }
+      .row { display: flex; justify-content: space-between; gap: 10px; }
+      .row b { color: #fff; font-weight: 600; }
+      button { font: inherit; color: var(--text); background: #1b1b2c; border: 1px solid #33334f;
+        border-radius: 6px; padding: 7px 10px; cursor: pointer; }
+      button:hover { background: #24243a; }
+      button.on { background: #1f4d33; border-color: #2f7a4f; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .grid button { text-align: left; }
+      .controls { display: flex; gap: 8px; align-items: center; }
+      input[type=range] { width: 100%; }
+      .hint { color: var(--dim); font-size: 11px; }
+      .plan { color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>TETR.IO BOT</h1>
+      <span>engine demo — BFS placement search, SRS+ kicks, T-spins, hold</span>
+    </header>
+    <main>
+      <canvas id="board" width="300" height="600"></canvas>
+      <aside>
+        <div class="card">
+          <h2>STATS</h2>
+          <div class="row"><span>pieces</span><b id="s-pieces">0</b></div>
+          <div class="row"><span>lines</span><b id="s-lines">0</b></div>
+          <div class="row"><span>lines / piece</span><b id="s-lpp">0.00</b></div>
+          <div class="row"><span>spins</span><b id="s-spins">0</b></div>
+          <div class="row"><span>stack / holes</span><b id="s-stack">0 / 0</b></div>
+          <div class="row"><span>top-outs</span><b id="s-topouts">0</b></div>
+        </div>
+
+        <div class="card">
+          <h2>SCENARIO</h2>
+          <div class="grid" id="scenarios"></div>
+        </div>
+
+        <div class="card">
+          <h2>CONTROLS</h2>
+          <div class="controls">
+            <button id="play">pause</button>
+            <button id="step">step</button>
+            <button id="reset">reset</button>
+          </div>
+          <p class="hint">speed <b id="speed-label">10</b> pieces/s</p>
+          <input id="speed" type="range" min="1" max="40" value="10" />
+        </div>
+
+        <div class="card">
+          <h2>LAST DECISION</h2>
+          <div class="plan" id="plan">—</div>
+          <p class="hint" id="hint">the white outline is where it is about to drop</p>
+        </div>
+      </aside>
+    </main>
+
+    <script>
+      /*__ENGINE__*/
+    </script>
+    <script>
+      /*__DEMO__*/
+    </script>
+  </body>
+</html>

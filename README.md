@@ -147,6 +147,31 @@ npm test        # 34 unit tests
 npm run e2e     # two-phase end-to-end: 20s of real play + 3 auto-restarted games
 ```
 
+## Interactive demo (no browser automation)
+
+![Engine demo](demo/screenshot.png)
+
+`demo/index.html` is a single self-contained page — open it directly in a
+browser, no server needed. It runs the *same* engine as the userscript
+(`scripts/build-demo.mjs` extracts the `#region engine` block, so there is one
+source of truth) against five scenarios:
+
+| scenario | what it shows |
+| --- | --- |
+| empty board | plain stacking behaviour |
+| T-spin slot | the reachability search finding a spin the naive planner cannot see |
+| garbage + well | digging out of a garbage dump |
+| tall jagged stack | recovery from a bad board |
+| three wells | I-piece management |
+
+Controls: play / pause, single step, reset, and a speed slider. Stats: pieces,
+lines, lines per piece, spins, stack height, holes, top-outs. The white outline
+is the placement the bot is about to commit to.
+
+```bash
+node scripts/build-demo.mjs   # regenerate demo/index.html after engine changes
+```
+
 ## Driving a real client
 
 The bot does not need any cooperation from the client: it only needs a canvas on
