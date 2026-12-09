@@ -964,7 +964,13 @@
 
       // Did the previous piece land exactly where it was aimed?
       if (pendingPrediction) {
-        const diff = boardDiff(settled, pendingPrediction);
+        // Only look at the rows the piece landed in: the spawn area legitimately
+        // differs (the next piece is already sitting there).
+        const from = Math.max(0, (pendingPrediction.from - 1) * COLS);
+        let diff = 0;
+        for (let i = from; i < settled.length; i += 1) {
+          if (settled[i] !== pendingPrediction.board[i]) diff += 1;
+        }
         if (diff > 0) {
           state.mismatches += 1;
           state.lastMismatch = diff;
@@ -1069,11 +1075,11 @@
 
       const before = solidCount(settled);
       try {
-        pendingPrediction = predictBoard(settled, piece.name, {
-          rot: action.rot,
-          col: action.col,
-          row: confirmed && typeof confirmed.row === 'number' ? confirmed.row : action.row,
-        });
+        const landingRow = confirmed && typeof confirmed.row === 'number' ? confirmed.row : action.row;
+        pendingPrediction = {
+          board: predictBoard(settled, piece.name, { rot: action.rot, col: action.col, row: landingRow }),
+          from: landingRow,
+        };
       } catch {
         pendingPrediction = null;
       }
