@@ -1,0 +1,25 @@
+{
+  "name": "tetrio-auto",
+  "version": "0.1.0",
+  "description": "Vision-driven browser-automation bot that plays TETR.IO solo/offline modes continuously (10x20 board reader + placement search AI + DAS/ARR input layer).",
+  "type": "module",
+  "license": "MIT",
+  "author": "MMiter",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "tetrio-auto": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js play",
+    "mock": "node src/index.js play --target mock --games 3",
+    "selfcheck": "node src/index.js selfcheck",
+    "e2e": "node scripts/e2e.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0",
+    "pngjs": "^7.0.0"
+  }
+}

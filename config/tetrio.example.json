@@ -1,0 +1,62 @@
+{
+  "_comment": "Example config for driving the real TETR.IO web client in a SOLO mode. Copy to config/local.json and fill in the values you measure with `node src/index.js probe --target tetrio`. See the Scope section of the README: online matchmaking is not automated on purpose.",
+  "target": {
+    "name": "tetrio",
+    "url": "https://tetr.io/",
+    "canvasSelector": null,
+    "rect": null,
+    "insets": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+    "selectors": {
+      "playing": null,
+      "gameover": null,
+      "menu": null
+    },
+    "holdRect": null,
+    "start": { "keys": [], "click": [], "delayMs": 0 },
+    "restart": { "keys": ["Enter"], "click": [], "delayMs": 0 }
+  },
+  "browser": {
+    "mode": "launch",
+    "channel": "msedge",
+    "headless": false,
+    "userDataDir": ".profile",
+    "cdpUrl": "http://127.0.0.1:9222",
+    "viewport": { "width": 1280, "height": 900 }
+  },
+  "board": {
+    "cols": 10,
+    "rows": 20,
+    "palette": {},
+    "background": [16, 16, 24],
+    "thresholds": { "solidMin": 0.7, "ghostMin": 0.18, "maxResidual": 52 }
+  },
+  "input": {
+    "mode": "tap",
+    "keys": {
+      "left": "ArrowLeft",
+      "right": "ArrowRight",
+      "softDrop": "ArrowDown",
+      "hardDrop": "Space",
+      "rotateCW": "ArrowUp",
+      "rotateCCW": "KeyZ",
+      "hold": "KeyC"
+    },
+    "timing": { "tapMs": 12, "gapMs": 8, "dasMs": 130, "arrMs": 18 }
+  },
+  "ai": { "useHold": false, "holdMargin": 12, "weights": {} },
+  "loop": {
+    "pollMs": 45,
+    "afterActionMs": 20,
+    "lockTimeoutMs": 600,
+    "maxMovesPerTick": 6,
+    "gameOverDetectMs": 1500,
+    "gameOverMinBlocks": 8,
+    "restartCooldownMs": 1500,
+    "maxRestartAttempts": 5,
+    "restartDelayMs": 900,
+    "idleTimeoutMs": 0,
+    "maxGames": 0,
+    "maxMinutes": 0
+  },
+  "log": { "level": "info" }
+}

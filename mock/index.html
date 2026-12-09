@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>mock tetris client</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0b0b12;
+        color: #e8e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        overflow: hidden;
+        user-select: none;
+      }
+      #app {
+        display: flex;
+        gap: 24px;
+        align-items: flex-start;
+        justify-content: center;
+        padding: 24px;
+      }
+      #side {
+        width: 160px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      .panel {
+        border: 1px solid #23233a;
+        padding: 10px;
+        background: #12121c;
+      }
+      .label {
+        font-size: 11px;
+        letter-spacing: 0.14em;
+        color: #6f6f8f;
+        margin-bottom: 6px;
+      }
+      #board {
+        display: block;
+        background: #101018;
+      }
+      #status {
+        font-size: 12px;
+        line-height: 1.6;
+      }
+      #overlay {
+        position: fixed;
+        inset: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: rgba(6, 6, 12, 0.72);
+        text-align: center;
+        font-size: 26px;
+        letter-spacing: 0.08em;
+        white-space: pre-line;
+      }
+      #overlay.show {
+        display: flex;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="side">
+        <div class="panel">
+          <div class="label">HOLD</div>
+          <canvas id="hold" width="90" height="90"></canvas>
+        </div>
+        <div class="panel">
+          <div class="label">STATS</div>
+          <div id="status">press ENTER</div>
+        </div>
+        <div class="panel">
+          <div class="label">KEYS</div>
+          <div style="font-size: 11px; line-height: 1.7; color: #8f8fa8">
+            ← → move<br />
+            ↑ / Z rotate<br />
+            ↓ soft drop<br />
+            SPACE hard drop<br />
+            C hold
+          </div>
+        </div>
+      </div>
+      <canvas id="board" width="300" height="600"></canvas>
+    </div>
+    <div id="overlay"></div>
+    <script src="./game.js"></script>
+  </body>
+</html>
