@@ -147,30 +147,31 @@ npm test        # 34 unit tests
 npm run e2e     # two-phase end-to-end: 20s of real play + 3 auto-restarted games
 ```
 
-## Interactive demo (no browser automation)
+## Terminal demo (Node, no browser)
 
-![Engine demo](demo/screenshot.png)
+```bash
+node demo/terminal.js                     # run all scenarios
+node demo/terminal.js --scenario tspin    # just the T-spin slot
+node demo/terminal.js --speed 4 --max 80  # slower, longer
+```
 
-`demo/index.html` is a single self-contained page — open it directly in a
-browser, no server needed. It runs the *same* engine as the userscript
-(`scripts/build-demo.mjs` extracts the `#region engine` block, so there is one
-source of truth) against five scenarios:
+It renders the board straight into the console with the bot's own engine and
+walks through five situations:
 
 | scenario | what it shows |
 | --- | --- |
-| empty board | plain stacking behaviour |
-| T-spin slot | the reachability search finding a spin the naive planner cannot see |
-| garbage + well | digging out of a garbage dump |
-| tall jagged stack | recovery from a bad board |
-| three wells | I-piece management |
+| `empty` | plain stacking behaviour |
+| `tspin` | a T-spin under an overhang — the placement only exists because the planner searches reachable states; the first piece is forced to T so you can watch it |
+| `garbage` | digging out of a garbage dump |
+| `high` | recovery from a tall jagged stack |
+| `wells` | vertical I pieces into three wells |
 
-Controls: play / pause, single step, reset, and a speed slider. Stats: pieces,
-lines, lines per piece, spins, stack height, holes, top-outs. The white outline
-is the placement the bot is about to commit to.
+Live panel: pieces, lines, lines per piece, spins, stack height, holes, top-outs,
+hold, next queue and the last decision the bot made.
 
-```bash
-node scripts/build-demo.mjs   # regenerate demo/index.html after engine changes
-```
+`demo/engine.js` is generated from the userscript by
+`node scripts/build-demo.mjs`, which lifts the `#region engine` block, so the
+demo always runs exactly the planner that ships in the Tampermonkey script.
 
 ## Driving a real client
 
