@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
 // @namespace    https://github.com/139167/tetrio-auto
-// @version      1.4.0
+// @version      1.4.1
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
@@ -467,12 +467,22 @@
     const height = maxHeightOf(board);
     const pick = (opts) => {
       if (!opts.length) return null;
-      if (height < 12) return opts[0];
-      // Panic guard: once the stack is tall, refuse to make it taller unless the
-      // move clears a line. This is what stops a bad streak from becoming a
-      // top-out — a tall board needs flattening, not another two rows.
-      const safe = opts.filter((o) => o.cleared > 0 || o.maxHeight <= height);
-      return (safe.length ? safe : opts)[0];
+
+      // Danger mode. Survival at the top is not about "not getting taller" — a
+      // stack parked at 12 rows never comes down either. Above 10 rows a clear
+      // is preferred; above 14 it is mandatory unless nothing clears, in which
+      // case take the lowest possible landing.
+      if (height >= 14) {
+        const clearing = opts.filter((o) => o.cleared > 0);
+        if (clearing.length) return clearing.sort((a, b) => b.cleared - a.cleared || b.score - a.score)[0];
+        return opts.slice().sort((a, b) => a.maxHeight - b.maxHeight || b.score - a.score)[0];
+      }
+      if (height >= 10) {
+        const clearing = opts.filter((o) => o.cleared > 0);
+        if (clearing.length) return clearing.sort((a, b) => b.score - a.score)[0];
+        return opts.slice().sort((a, b) => a.maxHeight - b.maxHeight || b.score - a.score)[0];
+      }
+      return opts[0];
     };
 
     let best = pick(placements(board, name));
