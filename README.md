@@ -147,7 +147,21 @@ npm test        # 34 unit tests
 npm run e2e     # two-phase end-to-end: 20s of real play + 3 auto-restarted games
 ```
 
-## Terminal demo (Node, no browser)
+## Demos (both run by node, on the same engine)
+
+### GUI
+
+```bash
+node demo/server.js            # opens http://127.0.0.1:7801
+PORT=8080 node demo/server.js
+```
+
+A tiny dependency-free local server plus one page: canvas board, five scenarios,
+play / pause / single step / reset, a speed slider, and live stats (pieces,
+lines, lines per piece, spins, hold, stack height, holes, top-outs). The outlined
+cells are the placement the bot is about to commit to.
+
+### Terminal
 
 ```bash
 node demo/terminal.js                     # run all scenarios
@@ -155,8 +169,7 @@ node demo/terminal.js --scenario tspin    # just the T-spin slot
 node demo/terminal.js --speed 4 --max 80  # slower, longer
 ```
 
-It renders the board straight into the console with the bot's own engine and
-walks through five situations:
+The same five scenarios drawn straight into the console:
 
 | scenario | what it shows |
 | --- | --- |
@@ -166,12 +179,9 @@ walks through five situations:
 | `high` | recovery from a tall jagged stack |
 | `wells` | vertical I pieces into three wells |
 
-Live panel: pieces, lines, lines per piece, spins, stack height, holes, top-outs,
-hold, next queue and the last decision the bot made.
-
-`demo/engine.js` is generated from the userscript by
-`node scripts/build-demo.mjs`, which lifts the `#region engine` block, so the
-demo always runs exactly the planner that ships in the Tampermonkey script.
+Both demos import `demo/engine.js`, which `node scripts/build-demo.mjs`
+generates by lifting the `#region engine` block out of the userscript — so the
+demos run exactly the planner that ships in the Tampermonkey script, not a copy.
 
 ## Driving a real client
 

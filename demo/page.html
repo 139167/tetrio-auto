@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>TETR.IO bot — demo</title>
+    <style>
+      :root { --bg:#0b0b12; --panel:#12121c; --line:#26263c; --text:#dfe3f0; --dim:#8b8fb0; --accent:#7fd1ff; }
+      * { box-sizing: border-box; }
+      html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+        font:13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+      header { display:flex; align-items:baseline; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); }
+      header h1 { margin:0; font-size:14px; letter-spacing:.16em; color:var(--accent); font-weight:600; }
+      header span { color:var(--dim); font-size:12px; }
+      main { display:flex; gap:24px; padding:20px; align-items:flex-start; }
+      canvas { display:block; background:#101018; border:1px solid var(--line); border-radius:4px; }
+      aside { display:flex; flex-direction:column; gap:14px; width:310px; }
+      .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+      .card h2 { margin:0 0 8px; font-size:11px; letter-spacing:.14em; color:var(--dim); font-weight:600; }
+      .row { display:flex; justify-content:space-between; gap:10px; }
+      .row b { color:#fff; font-weight:600; }
+      button { font:inherit; color:var(--text); background:#1b1b2c; border:1px solid #33334f;
+        border-radius:6px; padding:7px 10px; cursor:pointer; }
+      button:hover { background:#24243a; }
+      button.on { background:#1f4d33; border-color:#2f7a4f; }
+      .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+      .grid2 button { text-align:left; }
+      .controls { display:flex; gap:8px; align-items:center; }
+      input[type=range] { width:100%; }
+      .hint { color:var(--dim); font-size:11px; margin:6px 0 0; }
+      .plan { color:var(--accent); min-height:20px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>TETR.IO BOT</h1>
+      <span>demo — reachability search, SRS+ kicks, T-spins, hold</span>
+    </header>
+    <main>
+      <canvas id="board" width="300" height="600"></canvas>
+      <aside>
+        <div class="card">
+          <h2>STATS</h2>
+          <div class="row"><span>pieces</span><b id="s-pieces">0</b></div>
+          <div class="row"><span>lines</span><b id="s-lines">0</b></div>
+          <div class="row"><span>lines / piece</span><b id="s-lpp">0.00</b></div>
+          <div class="row"><span>spins</span><b id="s-spins">0</b></div>
+          <div class="row"><span>hold</span><b id="s-hold">–</b></div>
+          <div class="row"><span>stack / holes</span><b id="s-stack">0 / 0</b></div>
+          <div class="row"><span>top-outs</span><b id="s-topouts">0</b></div>
+        </div>
+
+        <div class="card">
+          <h2>SCENARIO</h2>
+          <div class="grid2" id="scenarios"></div>
+        </div>
+
+        <div class="card">
+          <h2>CONTROLS</h2>
+          <div class="controls">
+            <button id="play">pause</button>
+            <button id="step">step</button>
+            <button id="reset">reset</button>
+          </div>
+          <p class="hint">speed <b id="speed-label">8</b> pieces/s</p>
+          <input id="speed" type="range" min="1" max="30" value="8" />
+        </div>
+
+        <div class="card">
+          <h2>LAST DECISION</h2>
+          <div class="plan" id="plan">—</div>
+          <p class="hint">the outlined cells are where it is about to drop</p>
+        </div>
+      </aside>
+    </main>
+    <script type="module">
+      import { NAMES, COLS, ROWS, emptyBoard, place, cellsFor, placements } from '/engine.js';
+
+      const PALETTE = { 1:'#52ceac', 2:'#6652ce', 3:'#ce8152', 4:'#cec552', 5:'#80ce52', 6:'#c352ce', 7:'#ce5259', 8:'#808080' };
+      const CELL = 30;
+      const canvas = document.getElementById('board');
+      const ctx = canvas.getContext('2d');
+      const $ = (id) => document.getElementById(id);
+
+      let board = emptyBoard();
+      let queue = [];
+      let hold = null;
+      let pieces = 0, lines = 0, spins = 0, topouts = 0;
+      let pending = null, flash = null;
+      let running = true, speed = 8, scenario = 'empty', timer = 0;
+
+      const SCENARIOS = {
+        empty: { label: 'empty board', setup() {} },
+        tspin: {
+          label: 'T-spin slot', first: 'T',
+          setup() { fillRow(17, '....#.....'); fillRow(19, '#####.####'); },
+        },
+        garbage: {
+          label: 'garbage + well',
+          setup() {
+            for (let y = 15; y < ROWS; y++) { const hole = (y * 3) % 9;
+              for (let x = 0; x < 9; x++) if (x !== hole) board[y * COLS + x] = 8; }
+          },
+        },
+        high: {
+          label: 'tall stack',
+          setup() {
+            const heights = [6, 9, 4, 11, 8, 3, 10, 7, 5, 9];
+            for (let x = 0; x < COLS; x++) for (let y = ROWS - heights[x]; y < ROWS; y++) board[y * COLS + x] = 8;
+          },
+        },
+        wells: {
+          label: 'three wells', first: 'I',
+          setup() {
+            for (let y = 14; y < ROWS; y++) for (let x = 0; x < COLS; x++) if (x !== 2 && x !== 5 && x !== 8) board[y * COLS + x] = 8;
+          },
+        },
+      };
+
+      function fillRow(y, pattern) {
+        for (let x = 0; x < COLS; x++) board[y * COLS + x] = pattern[x] === '#' ? 8 : 0;
+      }
+
+      const bagOf = () => {
+        const b = NAMES.slice();
+        for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; }
+        return b;
+      };
+
+      function stats() {
+        let height = 0, holes = 0;
+        for (let x = 0; x < COLS; x++) {
+          let seen = false;
+          for (let y = 0; y < ROWS; y++) {
+            if (board[y * COLS + x]) { if (!seen) height = Math.max(height, ROWS - y); seen = true; }
+            else if (seen) holes++;
+          }
+        }
+        return { height, holes };
+      }
+
+      function draw() {
+        ctx.fillStyle = '#101018'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = '#1a1a2a'; ctx.lineWidth = 1;
+        for (let c = 1; c < COLS; c++) { ctx.beginPath(); ctx.moveTo(c * CELL + 0.5, 0); ctx.lineTo(c * CELL + 0.5, canvas.height); ctx.stroke(); }
+        for (let r = 1; r < ROWS; r++) { ctx.beginPath(); ctx.moveTo(0, r * CELL + 0.5); ctx.lineTo(canvas.width, r * CELL + 0.5); ctx.stroke(); }
+
+        for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+          const id = board[y * COLS + x];
+          if (!id) continue;
+          ctx.fillStyle = PALETTE[id] || '#888';
+          ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+          ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.fillRect(x * CELL, y * CELL, CELL, 3);
+          ctx.fillStyle = 'rgba(0,0,0,0.22)'; ctx.fillRect(x * CELL, y * CELL + CELL - 3, CELL, 3);
+        }
+
+        if (flash !== null) { ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fillRect(0, flash * CELL, canvas.width, CELL); }
+
+        if (pending) {
+          const id = NAMES.indexOf(pending.name) + 1;
+          for (const [cx, cy] of pending.cells) {
+            const x = (pending.col + cx) * CELL, y = (pending.row + cy) * CELL;
+            ctx.globalAlpha = 0.18; ctx.fillStyle = PALETTE[id] || '#888'; ctx.fillRect(x, y, CELL, CELL); ctx.globalAlpha = 1;
+            ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(x + 4, y + 4, CELL - 8, CELL - 8);
+          }
+        }
+      }
+
+      function updateStats() {
+        const m = stats();
+        $('s-pieces').textContent = pieces;
+        $('s-lines').textContent = lines;
+        $('s-lpp').textContent = (lines / Math.max(1, pieces)).toFixed(2);
+        $('s-spins').textContent = spins;
+        $('s-hold').textContent = hold || '–';
+        $('s-stack').textContent = `${m.height} / ${m.holes}`;
+        $('s-topouts').textContent = topouts;
+      }
+
+      function plan() {
+        while (queue.length < 7) queue.push(...bagOf());
+        if (pieces === 0 && SCENARIOS[scenario].first) queue.unshift(SCENARIOS[scenario].first);
+        const name = queue.shift();
+
+        let best = placements(board, name)[0];
+        let swap = false;
+        if (hold && hold !== name) {
+          const alt = placements(board, hold)[0];
+          if (alt && best && alt.score > best.score + 12) { best = alt; swap = true; }
+        }
+        if (!best) { topouts++; applyScenario(scenario); return; }
+
+        let playing = name;
+        if (swap) { playing = hold; hold = name; }
+
+        pending = { name: playing, rot: best.rot, col: best.col, row: best.row, cells: cellsFor(playing, best.rot), spin: best.spin };
+        $('plan').textContent = `${playing}${best.spin ? ' T-SPIN' : ''} → rotation ${best.rot}, column ${best.col}${best.cleared ? `, clears ${best.cleared}` : ''}`;
+        updateStats();
+        draw();
+      }
+
+      function commit() {
+        if (!pending) return;
+        const id = NAMES.indexOf(pending.name) + 1;
+        const result = place(board, pending.cells, pending.col, pending.row, id);
+        board = result.board;
+        if (result.cleared) { lines += result.cleared; flash = pending.row; setTimeout(() => { flash = null; draw(); }, 140); }
+        if (pending.spin) spins++;
+        pieces++;
+        pending = null;
+      }
+
+      function loop() {
+        if (!running) return;
+        commit();
+        plan();
+        timer = setTimeout(loop, 1000 / speed);
+      }
+
+      function applyScenario(key) {
+        scenario = key;
+        board = emptyBoard(); queue = []; hold = null;
+        pieces = lines = spins = topouts = 0;
+        pending = null; flash = null;
+        SCENARIOS[key].setup();
+        for (const k of Object.keys(SCENARIOS)) document.querySelector(`[data-scenario="${k}"]`).classList.toggle('on', k === key);
+        updateStats(); draw();
+      }
+
+      const grid = $('scenarios');
+      for (const [key, def] of Object.entries(SCENARIOS)) {
+        const b = document.createElement('button');
+        b.textContent = def.label; b.dataset.scenario = key;
+        b.addEventListener('click', () => { applyScenario(key); restart(); });
+        grid.appendChild(b);
+      }
+
+      function restart() { clearTimeout(timer); pending = null; flash = null; draw(); timer = setTimeout(loop, 60); }
+
+      $('play').addEventListener('click', () => {
+        running = !running;
+        $('play').textContent = running ? 'pause' : 'play';
+        $('play').classList.toggle('on', !running);
+        if (running) restart(); else clearTimeout(timer);
+      });
+      $('step').addEventListener('click', () => {
+        running = false; $('play').textContent = 'play'; clearTimeout(timer);
+        commit(); plan(); draw();
+      });
+      $('reset').addEventListener('click', () => { applyScenario(scenario); restart(); });
+      $('speed').addEventListener('input', (e) => { speed = Number(e.target.value); $('speed-label').textContent = speed; });
+
+      applyScenario('empty');
+      restart();
+    </script>
+  </body>
+</html>
