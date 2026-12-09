@@ -156,6 +156,8 @@ node demo/server.js            # opens http://127.0.0.1:7801
 PORT=8080 node demo/server.js
 ```
 
+![GUI demo](docs/demo-gui.png)
+
 A tiny dependency-free local server plus one page: canvas board, five scenarios,
 play / pause / single step / reset, a speed slider, and live stats (pieces,
 lines, lines per piece, spins, hold, stack height, holes, top-outs). The outlined
