@@ -50,12 +50,8 @@ if (missing.length) throw new Error(`engine block is missing: ${missing.join(', 
 
 const footer = `\nexport { ${names.join(', ')} };\n`;
 
-const demo = fs.readFileSync('demo/demo.js', 'utf8');
-const template = fs.readFileSync('demo/template.html', 'utf8');
-const html = template
-  .replace('/*__ENGINE__*/', `${header}${block}`)
-  .replace('/*__DEMO__*/', demo);
-
+// ESM module for the Node terminal demo.
 fs.mkdirSync('demo', { recursive: true });
-fs.writeFileSync('demo/index.html', html);
-console.log(`demo/index.html written (${(html.length / 1024).toFixed(1)} kB, self-contained)`);
+fs.writeFileSync('demo/engine.js', header + block + footer);
+
+console.log(`demo/engine.js written (${((header + block + footer).length / 1024).toFixed(1)} kB)`);
