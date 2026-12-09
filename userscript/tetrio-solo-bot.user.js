@@ -65,7 +65,7 @@
     outlineMin: 135,
     // fraction of the 1..4px inner ring that must be bright for a ghost cell
     outlineRatio: 0.35,
-    tickMs: 15,
+    tickMs: 28,
     tapMs: 9,
     keyGapMs: 12,
     useHold: true,
@@ -213,8 +213,8 @@
     // Extra pressure against building tall/tunnelled boards.
     maxHeight: -2.6,
     bumpiness: -0.30,
-    tSpinLine: 22,
-    tSpinSetup: 8,
+    tSpinLine: 45,
+    tSpinSetup: 14,
   };
 
   const evaluate = (board, cleared, eroded, landingRow, spin) => {
@@ -623,7 +623,9 @@
             if (matched < 3) continue;
             const extras = cells.length - used.size;
             const score = matched - 0.5 * extras;
-            if (!best || score > best.score) best = { name, rot: repRot(name, rot), col, matched, extras, score };
+            if (!best || score > best.score) {
+              best = { name, rot: repRot(name, rot), col, row: top, matched, extras, score };
+            }
           }
         }
       }
@@ -691,6 +693,8 @@
     misses: 0,
     lastLanded: null,
     holds: 0,
+    mismatches: 0,
+    lastMismatch: 0,
     hold: null,
     readMs: 0,
     tickMs: 0,
@@ -708,6 +712,7 @@
     };
   };
 
+  let pendingPrediction = null;
   let busy = false;
   let dropPending = false;
   let dropPendingCount = 0;
@@ -797,6 +802,26 @@
     return false;
   };
 
+  /**
+   * What the board must look like after this drop.
+   *
+   * The bot knows the piece, its rotation, its column and where it lands, so the
+   * next board is fully determined. Comparing it with what is actually on screen
+   * afterwards is the difference between "it played a piece" and "it played the
+   * piece it intended to".
+   */
+  const predictBoard = (settled, pieceName, action) => {
+    const cells = cellsFor(pieceName, action.rot);
+    const id = NAMES.indexOf(pieceName) + 1;
+    return place(settled, cells, action.col, action.row, id).board;
+  };
+
+  const boardDiff = (a, b) => {
+    let n = 0;
+    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) n += 1;
+    return n;
+  };
+
   /** Compress a BFS path: consecutive same-direction moves / rotations merge. */
   const compressPath = (path) => {
     const out = [];
@@ -834,12 +859,14 @@
   const readHold = (cv, gl, rect) =>
     new Promise((resolve) => {
       requestAnimationFrame(() => {
-        const size = Math.round(rect.width * 0.42);
-        const x = Math.max(0, Math.round(rect.x - size - rect.width * 0.05));
-        const y = Math.round(rect.y + rect.height * 0.01);
-        const w = Math.min(size, cv.width - x);
-        const h = Math.min(size, cv.height - y);
-        if (w < 8 || h < 8) return resolve(null);
+        // The HOLD panel is the box immediately left of the playfield. These
+        // offsets are relative to the calibrated playfield, so they survive a
+        // resize.
+        const x = Math.round(rect.x - rect.width * 0.51);
+        const y = Math.round(rect.y + rect.height * 0.03);
+        const w = Math.round(rect.width * 0.46);
+        const h = Math.round(rect.height * 0.17);
+        if (x < 0 || y < 0 || w < 8 || h < 8 || x + w > cv.width || y + h > cv.height) return resolve(null);
         const buf = new Uint8Array(w * h * 4);
         try {
           gl.readPixels(x, cv.height - y - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
@@ -847,37 +874,45 @@
           return resolve(null);
         }
 
-        const counts = new Map();
+        // The preview is drawn dim and shaded, so exact colours repeat rarely.
+        // Average the strongly coloured pixels instead and match that colour by
+        // direction (hue), which is brightness invariant.
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let n = 0;
         for (let i = 0; i < buf.length; i += 4) {
           const r = buf[i];
           const g = buf[i + 1];
           const b = buf[i + 2];
           const mx = Math.max(r, g, b);
-          if (mx < 60 || mx - Math.min(r, g, b) < 45) continue;
-          const key = `${r},${g},${b}`;
-          counts.set(key, (counts.get(key) || 0) + 1);
+          const sat = mx - Math.min(r, g, b);
+          if (mx < 35 || sat < 30) continue;
+          sr += r;
+          sg += g;
+          sb += b;
+          n += 1;
         }
-        let bestKey = null;
-        let bestN = 0;
-        for (const [k, n] of counts) {
-          if (n > bestN) {
-            bestN = n;
-            bestKey = k;
-          }
+        if (n < 120) {
+          state.holdRaw = { n };
+          return resolve(null);
         }
-        if (!bestKey || bestN < 40) return resolve(null);
 
-        const [r, g, b] = bestKey.split(',').map(Number);
+        const mean = [sr / n, sg / n, sb / n];
+        const len = Math.hypot(...mean) || 1;
         let bestName = null;
-        let bestD = Infinity;
+        let bestCos = 0;
         for (const [id, colour] of Object.entries(settings.palette)) {
-          const d = (colour[0] - r) ** 2 + (colour[1] - g) ** 2 + (colour[2] - b) ** 2;
-          if (d < bestD) {
-            bestD = d;
+          const cLen = Math.hypot(...colour) || 1;
+          const cos = (mean[0] * colour[0] + mean[1] * colour[1] + mean[2] * colour[2]) / (len * cLen);
+          if (cos > bestCos) {
+            bestCos = cos;
             bestName = NAMES[Number(id) - 1] || null;
           }
         }
-        resolve(bestD < 9000 ? bestName : null);
+
+        state.holdRaw = { n, mean: mean.map((v) => Math.round(v)), cos: +bestCos.toFixed(4) };
+        resolve(bestCos >= 0.99 ? bestName : null);
       });
     });
 
@@ -922,6 +957,18 @@
       }
 
       const settled = stripActivePiece(board.solid, piece);
+      if (state.pieces === 0 && solidCount(settled) === 0) state.hold = null;
+
+      // Did the previous piece land exactly where it was aimed?
+      if (pendingPrediction) {
+        const diff = boardDiff(settled, pendingPrediction);
+        if (diff > 0) {
+          state.mismatches += 1;
+          state.lastMismatch = diff;
+        }
+        pendingPrediction = null;
+      }
+
       const metrics = boardMetrics(settled);
       state.height = metrics.height;
       state.holes = metrics.holes;
@@ -932,8 +979,11 @@
         lastSolid = -1;
       }
 
-      const hold = settings.useHold ? await readHold(cv, gl, rect) : null;
-      state.hold = hold;
+      // The hold slot is tracked, not read: the bot owns every hold, so the slot
+      // content is exactly the last piece it put there. Reading it from pixels
+      // was both slow (an extra frame per tick) and unreliable (the preview is
+      // dim and sits on top of the background art).
+      const hold = settings.useHold ? state.hold : null;
 
       const action = chooseAction(settled, piece.name, hold);
       if (!action) {
@@ -941,10 +991,23 @@
         return;
       }
 
+      // An empty slot means the first hold is a gamble on an unknown next piece.
+      // Seed it once so the planner knows what is in there from then on.
+      if (settings.useHold && !state.hold && !state.seeded && state.pieces >= 1) {
+        state.seeded = true;
+        state.status = `seed hold with ${piece.name}`;
+        await doTap('hold');
+        state.holds += 1;
+        state.hold = piece.name;
+        await sleep(settings.holdDelayMs);
+        return;
+      }
+
       if (action.useHold) {
         state.status = `hold ${piece.name} → ${action.name}`;
         await doTap('hold');
         state.holds += 1;
+        // Swapping puts the current piece into the slot.
         state.hold = piece.name;
         await sleep(settings.holdDelayMs);
         return;
@@ -968,20 +1031,49 @@
         await tapMove(action.col - piece.col);
       }
 
-      // Exactly one verification read, one bounded correction, then commit.
-      const check = await readBoard(cv, gl, rect);
-      const now = check && identifyPiece(check.ghost);
-      if (!now || now.name !== piece.name) {
-        state.status = 'piece vanished';
-        return;
+      // Accuracy gate: read back, correct, read again. The drop is only issued
+      // once the ghost confirms the piece is on the planned rotation and column.
+      // If it never lines up, the piece is left to fall on its own rather than
+      // being slammed into a column nobody asked for.
+      let aligned = false;
+      let confirmed = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const check = await readBoard(cv, gl, rect);
+        const now = check && identifyPiece(check.ghost);
+        if (!now || now.name !== piece.name) {
+          state.status = 'piece vanished';
+          return;
+        }
+        const rotOk = now.rot === action.rot;
+        const colOk = now.col === action.col;
+        if (rotOk && colOk) {
+          aligned = true;
+          confirmed = now;
+          break;
+        }
+        if (!rotOk) {
+          const cw = (action.rot - now.rot + 4) % 4;
+          await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
+        }
+        if (!colOk) await tapMove(action.col - now.col);
+        await sleep(12);
       }
-      if (now.col !== action.col) await tapMove(action.col - now.col);
-      if (now.rot !== action.rot) {
-        const cw = (action.rot - now.rot + 4) % 4;
-        await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
+      if (!aligned) {
+        state.misses += 1;
+        state.status = 'not aligned — left to fall';
+        return;
       }
 
       const before = solidCount(settled);
+      try {
+        pendingPrediction = predictBoard(settled, piece.name, {
+          rot: action.rot,
+          col: action.col,
+          row: confirmed && typeof confirmed.row === 'number' ? confirmed.row : action.row,
+        });
+      } catch {
+        pendingPrediction = null;
+      }
       state.pieces += 1;
       if (action.spin) state.spins += 1;
       await doTap('hardDrop');
@@ -1032,6 +1124,7 @@
       <div class="row"><span>stack / holes</span><b id="tsb-stack">0 / 0</b></div>
       <div class="row"><span>misplaced</span><b id="tsb-miss">0</b></div>
       <div class="row"><span>hold</span><b id="tsb-hold">–</b></div>
+      <div class="row"><span>board errors</span><b id="tsb-err">0</b></div>
       <div class="row"><span>read / tick</span><b id="tsb-perf">0 / 0 ms</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
@@ -1054,6 +1147,7 @@
     panel.querySelector('#tsb-stack').textContent = `${s.height} / ${s.holes}`;
     panel.querySelector('#tsb-miss').textContent = String(s.misses);
     panel.querySelector('#tsb-hold').textContent = s.hold || '–';
+    panel.querySelector('#tsb-err').textContent = `${s.mismatches}${s.lastMismatch ? ` (${s.lastMismatch})` : ''}`;
     panel.querySelector('#tsb-perf').textContent = `${s.readMs} / ${s.tickMs} ms`;
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
@@ -1068,6 +1162,7 @@
       state.startedAt = performance.now();
       state.pieces = 0;
       state.lines = 0;
+      state.hold = null;
       state.status = 'starting';
     } else {
       state.status = 'stopped';
@@ -1231,7 +1326,7 @@
     }
     const piece = identifyPiece(board.ghost);
     const stripped = piece ? solid - (() => { let n = 0; const b = stripActivePiece(board.solid, piece); for (let i = 0; i < b.length; i += 1) if (b[i]) n += 1; return n; })() : 0;
-    return { solid, ghost, piece, stripped, rect, rows };
+    return { solid, ghost, piece, stripped, rect, rows, hold: state.hold, holdRaw: state.holdRaw || null };
   };
 
   window.__tetrioSoloBot = {

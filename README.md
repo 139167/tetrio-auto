@@ -78,11 +78,15 @@ the page: no Node, no CDP, no screenshots.
   `event.keyCode`, which is `0` on synthetic events, so the script defines
   `keyCode`/`which` on the event before dispatching. (Plain synthetic events are
   silently ignored — that is why the naive approach appears to "do nothing".)
+* **Hold.** The slot is not read from pixels (the preview is dim and sits on the
+  background art, and the read was unreliable); it is *tracked*, because the bot
+  owns every swap. The slot is seeded once per run, then the planner freely
+  chooses between the current piece and the held one.
 * **One read, one burst per piece.** The planner returns a target rotation and
-  column; the executor sends every key press for that piece back-to-back (9 ms
-  taps, no re-read in between) and then hard-drops. Re-reading after each key —
-  the obvious implementation — costs a screenshot per action and is what makes a
-  naive bot crawl.
+  column; the executor replays the planner's own path (moves + kicks), then does
+  the confirmation read and drops. Reading after every key press — the obvious
+  implementation — costs a frame per action and is what made the first version
+  feel laggy.
 * **Placements are searched, not guessed.** The planner runs a breadth-first
   search over `(rotation, x, y)` using TETR.IO's kicks — plain SRS for JLSTZ and
   the symmetric SRS+ table for the I piece — and every reachable state also
@@ -99,13 +103,14 @@ Mechanics reference: [Rotation System in TETR.IO](https://harddrop.com/wiki/Rota
 (SRS+ and the 180 kick table) and [TETR.IO on TetrisWiki](https://tetris.wiki/TETR.IO)
 (playfield 10×40, 5 next pieces, All-Mini+ as the default spin rule).
 
-* **Stable-frame gate.** Every plan is made from two reads that agree. A single
-  read can catch a frame in the middle of a lock or a line clear; planning on
-  that frame drops a piece into a hole that does not exist.
-* **Self-correcting steering.** The bot never re-sends a movement it cannot see
-  yet. After each nudge it re-reads and applies only the *remaining* delta; if it
-  cannot line a piece up it lets it fall instead of hard-dropping it into the
-  wrong column.
+* **The drop is gated on confirmation.** After moving/rotating, the bot reads the
+  ghost back; the hard drop is only issued once the ghost shows the planned
+  rotation *and* column. If it cannot line the piece up it is left to fall
+  naturally rather than slammed into a column nobody asked for.
+* **Every drop is predicted and then checked.** The bot knows exactly which cells
+  the piece will occupy, so the next frame's board is fully determined. After the
+  lock it compares the real board with that prediction and counts a "board error"
+  when they differ — the panel shows the running count.
 
 Measured on the live client (ZEN): **~180 pieces/min, 0.42 lines/piece, stack
 stays low**. The headless simulation (`node scripts/simulate.js 2000`) reports
