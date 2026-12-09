@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
 // @namespace    https://github.com/139167/tetrio-auto
-// @version      1.1.0
+// @version      1.2.0
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
@@ -322,31 +322,131 @@
     return corners >= 3;
   };
 
+  // ----------------------------------------------------------- rotation system
+  // SRS kicks, offsets in (x, y) with y pointing *up* (the wiki convention);
+  // the board uses y down, so the y component is negated when applied.
+  // TETR.IO's default is SRS+ : JLSTZ kicks are plain SRS, the I piece gets its
+  // own symmetric table.
+  const KICKS_JLSTZ = {
+    '0>1': [[0, 0], [-1, 0], [-1, 1], [0, -2], [-1, -2]],
+    '1>0': [[0, 0], [1, 0], [1, -1], [0, 2], [1, 2]],
+    '1>2': [[0, 0], [1, 0], [1, -1], [0, 2], [1, 2]],
+    '2>1': [[0, 0], [-1, 0], [-1, 1], [0, -2], [-1, -2]],
+    '2>3': [[0, 0], [1, 0], [1, 1], [0, -2], [1, -2]],
+    '3>2': [[0, 0], [-1, 0], [-1, -1], [0, 2], [-1, 2]],
+    '3>0': [[0, 0], [-1, 0], [-1, -1], [0, 2], [-1, 2]],
+    '0>3': [[0, 0], [1, 0], [1, 1], [0, -2], [1, -2]],
+  };
+
+  const KICKS_I = {
+    '0>1': [[0, 0], [-2, 0], [1, 0], [-2, -1], [1, 2]],
+    '1>0': [[0, 0], [2, 0], [-1, 0], [2, 1], [-1, -2]],
+    '1>2': [[0, 0], [-1, 0], [2, 0], [-1, 2], [2, -1]],
+    '2>1': [[0, 0], [1, 0], [-2, 0], [1, -2], [-2, 1]],
+    '2>3': [[0, 0], [2, 0], [-1, 0], [2, 1], [-1, -2]],
+    '3>2': [[0, 0], [-2, 0], [1, 0], [-2, -1], [1, 2]],
+    '3>0': [[0, 0], [1, 0], [-2, 0], [1, -2], [-2, 1]],
+    '0>3': [[0, 0], [-1, 0], [2, 0], [-1, 2], [2, -1]],
+  };
+
+  const kickTable = (name) => (name === 'I' ? KICKS_I : KICKS_JLSTZ);
+
+  /**
+   * All placements the piece can actually reach *while it is falling*, found by
+   * breadth-first search over (rotation, x, y) with SRS kicks.
+   *
+   * Plain "drop it in every column" enumeration only ever produces flat drops.
+   * A T-spin double lives under an overhang and is only reachable by rotating
+   * into the slot, so it can never appear in that enumeration — that is the
+   * whole point of doing a reachability search instead.
+   *
+   * @returns {Array<{rot, col, row, cleared, eroded, spin, score, path}>}
+   */
   const placements = (board, name) => {
     const id = NAMES.indexOf(name) + 1;
-    const out = [];
-    for (let rot = 0; rot < 4; rot += 1) {
-      const cells = cellsFor(name, rot);
-      const w = widthOf(cells);
-      for (let col = 0; col <= COLS - w; col += 1) {
-        const y = dropY(board, cells, col);
-        if (y < 0) continue;
-        const result = place(board, cells, col, y, id);
-        const spin = name === 'T' && isTSpin(board, cells, col, y);
-        const pieceHeight = Math.max(...cells.map((c) => c[1])) + 1;
-        // Landing height is the height of the piece's centre above the floor.
-        const landingHeight = ROWS - y - pieceHeight / 2;
-        out.push({
-          rot: repRot(name, rot),
-          col,
-          row: y,
-          cleared: result.cleared,
-          eroded: result.eroded,
-          spin,
-          score: evaluate(result.board, result.cleared, result.eroded, landingHeight, spin),
-        });
+    const kicks = kickTable(name);
+
+    const startState = { rot: 0, x: 3, y: 0, path: [], lastRotate: false };
+    const seen = new Set();
+    const queue = [startState];
+    seen.add(`0,3,0`);
+
+    const landings = new Map();
+
+    const stateKey = (st) => `${st.rot},${st.x},${st.y}`;
+    const fits = (rot, x, y) => !collides(board, cellsFor(name, rot), x, y);
+
+    while (queue.length) {
+      const st = queue.shift();
+      const cells = cellsFor(name, st.rot);
+
+      // Every reachable state also implies its hard-drop landing.
+      if (fits(st.rot, st.x, st.y)) {
+        let y = st.y;
+        while (!collides(board, cells, st.x, y + 1)) y += 1;
+        const key = `${st.rot},${st.x},${y}`;
+        if (!landings.has(key)) {
+          landings.set(key, { rot: st.rot, col: st.x, row: y, path: st.path, lastRotate: st.lastRotate });
+        }
+      }
+
+      // horizontal moves
+      for (const dx of [-1, 1]) {
+        const nx = st.x + dx;
+        if (nx < -2 || nx > COLS + 1) continue;
+        if (!fits(st.rot, nx, st.y)) continue;
+        const key = `${st.rot},${nx},${st.y}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        queue.push({ rot: st.rot, x: nx, y: st.y, path: st.path.concat({ move: dx }), lastRotate: false });
+      }
+
+      // rotations (with kicks); a kick may push the piece down into a slot
+      for (const dir of [1, 3]) {
+        const toRot = (st.rot + dir) % 4;
+        const table = kicks[`${st.rot}>${toRot}`] || [[0, 0]];
+        for (const [kx, ky] of table) {
+          const nx = st.x + kx;
+          const ny = st.y - ky; // wiki y is up, board y is down
+          if (ny < -2 || ny > ROWS - 1) continue;
+          if (nx < -2 || nx > COLS + 1) continue;
+          if (!fits(toRot, nx, ny)) continue;
+          const key = `${toRot},${nx},${ny}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          queue.push({
+            rot: toRot,
+            x: nx,
+            y: ny,
+            path: st.path.concat({ rotate: dir === 1 ? 'cw' : 'ccw' }),
+            lastRotate: true,
+          });
+        }
       }
     }
+
+    const out = [];
+    for (const landing of landings.values()) {
+      const cells = cellsFor(name, landing.rot);
+      if (collides(board, cells, landing.col, landing.row)) continue;
+      const result = place(board, cells, landing.col, landing.row, id);
+      // TETR.IO counts a spin only if the last movement was a rotation *and* the
+      // three-corner rule holds at the final position.
+      const spin = name === 'T' && landing.lastRotate && isTSpin(board, cells, landing.col, landing.row);
+      const pieceHeight = Math.max(...cells.map((c) => c[1])) + 1;
+      const landingHeight = ROWS - landing.row - pieceHeight / 2;
+      out.push({
+        rot: repRot(name, landing.rot),
+        col: landing.col,
+        row: landing.row,
+        cleared: result.cleared,
+        eroded: result.eroded,
+        spin,
+        path: landing.path,
+        score: evaluate(result.board, result.cleared, result.eroded, landingHeight, spin),
+      });
+    }
+
     out.sort((a, b) => b.score - a.score || a.col - b.col || a.rot - b.rot);
     return out;
   };

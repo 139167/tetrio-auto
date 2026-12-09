@@ -83,10 +83,21 @@ the page: no Node, no CDP, no screenshots.
   taps, no re-read in between) and then hard-drops. Re-reading after each key —
   the obvious implementation — costs a screenshot per action and is what makes a
   naive bot crawl.
-* **T-spins.** Every T placement is checked with the 3-corner rule (walls and
-  floor count) and rewarded in the score. Spin placements are executed
-  *move → rotate → drop* so the rotation is the last movement before the lock,
-  which is what TETR.IO requires for a spin to register.
+* **Placements are searched, not guessed.** The planner runs a breadth-first
+  search over `(rotation, x, y)` using TETR.IO's kicks — plain SRS for JLSTZ and
+  the symmetric SRS+ table for the I piece — and every reachable state also
+  contributes its hard-drop landing. Enumerating "drop it in each column" can
+  only ever produce flat drops; a T-spin double lives under an overhang and is
+  reachable *only* by rotating into the slot, so it cannot appear in that
+  enumeration at all.
+* **Spins.** A placement counts as a spin when the last movement was a rotation
+  **and** the three-corner rule holds at the final position (walls and floor
+  count) — the same rule TETR.IO uses. Spin placements are executed
+  *move → rotate → drop* so the rotation really is the last movement.
+
+Mechanics reference: [Rotation System in TETR.IO](https://harddrop.com/wiki/Rotation_System_in_TETR.IO)
+(SRS+ and the 180 kick table) and [TETR.IO on TetrisWiki](https://tetris.wiki/TETR.IO)
+(playfield 10×40, 5 next pieces, All-Mini+ as the default spin rule).
 
 * **Stable-frame gate.** Every plan is made from two reads that agree. A single
   read can catch a frame in the middle of a lock or a line clear; planning on
@@ -96,10 +107,14 @@ the page: no Node, no CDP, no screenshots.
   cannot line a piece up it lets it fall instead of hard-dropping it into the
   wrong column.
 
-Measured on the live client (ZEN, 60 s): **151 pieces, 61 lines, stack height
-3–6, zero holes, ~150 pieces/min**, matching the headless simulation
-(`node scripts/simulate.js 2000` → 0.40 lines/piece, 0 top-outs, max height 8,
-max 4 holes).
+Measured on the live client (ZEN): **~180 pieces/min, 0.42 lines/piece, stack
+stays low**. The headless simulation (`node scripts/simulate.js 2000`) reports
+0.40 lines/piece, **0 top-outs over 2000 pieces**, max height 9, max 4 holes,
+111 spins, at ~1.1 ms per plan.
+
+Not implemented yet: 180° rotations (TETR.IO ships a custom 180 kick table),
+All-Mini+ immobile detection for non-T spins, and 2-ply lookahead over the next
+queue.
 
 **Limits**
 
