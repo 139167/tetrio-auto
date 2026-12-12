@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Tetris Solo Bot
 // @namespace    https://github.com/139167/tetris-auto
-// @version      1.4.1
+// @version      2.3.0
 // @description  Plays endless / line-race solo modes from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
-// @author       MMiter
+// @author       MMiter, Rupert Li
 // @match        https://tetr.io/*
 // @run-at       document-start
 // @grant        none
@@ -21,8 +21,8 @@
  *    (1-a)*background. Settled blocks have a≈1, the ghost silhouette has a≈0.2,
  *    empty cells a≈0.
  * 3. The ghost is a silhouette of the falling piece, so its *shape* identifies
- *    the piece and its column. The AI enumerates every rotation × column, drops
- *    the piece, clears lines and scores the board (Dellacherie heuristics).
+ *    the piece and its column. The AI searches reachable SRS moves and soft
+ *    drops, clears lines and scores the board (Dellacherie heuristics).
  * 4. Input is synthesised as KeyboardEvents. The client reads the legacy
  *    `event.keyCode`, which is 0 on synthetic events, so it is defined
  *    explicitly on the event object before dispatch.
@@ -41,7 +41,7 @@
 
   const DEFAULTS = {
     enabled: false,
-    // Playfield box in CSS pixels. null = auto-detect from the canvas layout.
+    // Playfield box in drawing-buffer pixels. null = guess from canvas layout.
     rect: null,
     // Measured from the live client with the default skin (see docs/client-notes.md).
     palette: {
@@ -66,12 +66,11 @@
     // fraction of the 1..4px inner ring that must be bright for a ghost cell
     outlineRatio: 0.35,
     tickMs: 16,
-    tapMs: 12,
-    keyGapMs: 12,
+    tapMs: 16,
+    keyGapMs: 0,
+    targetPPM: 0,
+    wallDAS: true,
     useHold: true,
-    // experimental: read the NEXT queue to cross-check the ghost
-    useQueue: false,
-    holdDelayMs: 30,
   };
 
   const KEYS = {
@@ -102,8 +101,9 @@
 
   const settings = {
     ...DEFAULTS,
-    enabled: load('enabled', DEFAULTS.enabled),
+    enabled: false,
     rect: load('rect', DEFAULTS.rect),
+    rectSize: load('rectSize', null),
     palette: load('palette', DEFAULTS.palette),
     background: load('background', DEFAULTS.background),
   };
@@ -128,21 +128,21 @@
     const minY = Math.min(...cells.map((c) => c[1]));
     return cells.map(([x, y]) => [x - minX, y - minY]).sort((a, b) => a[1] - b[1] || a[0] - b[0]);
   };
-  const rotateCW = (cells) => normalise(cells.map(([x, y]) => [3 - y, x]));
   const shapeKey = (cells) => cells.map(([x, y]) => `${x},${y}`).join(';');
 
   const ROTATIONS = {};
+  const OFFSETS = {};
   const REPRESENTATIVE = {};
-  const SHAPE_INDEX = new Map();
   for (const name of NAMES) {
-    const states = [normalise(SPAWN[name])];
-    for (let i = 1; i < 4; i += 1) states.push(rotateCW(states[i - 1]));
+    const size = name === 'I' || name === 'O' ? 4 : 3;
+    const raw = [SPAWN[name]];
+    for (let i = 1; i < 4; i += 1) {
+      raw.push(name === 'O' ? raw[0] : raw[i - 1].map(([x, y]) => [size - 1 - y, x]));
+    }
+    const states = raw.map(normalise);
+    OFFSETS[name] = raw.map((cells) => [Math.min(...cells.map(c => c[0])), Math.min(...cells.map(c => c[1]))]);
     ROTATIONS[name] = states;
-    REPRESENTATIVE[name] = states.map((s, rot) => {
-      const k = shapeKey(s);
-      if (!SHAPE_INDEX.has(k)) SHAPE_INDEX.set(k, rot);
-      return SHAPE_INDEX.get(k);
-    });
+    REPRESENTATIVE[name] = states.map(s => states.findIndex(other => shapeKey(other) === shapeKey(s)));
   }
   const cellsFor = (name, rot) => ROTATIONS[name][((rot % 4) + 4) % 4];
   const repRot = (name, rot) => REPRESENTATIVE[name][((rot % 4) + 4) % 4];
@@ -177,6 +177,11 @@
     }
     let cleared = 0;
     let eroded = 0;
+    const fullRows = new Set();
+    for (let row = 0; row < ROWS; row += 1) {
+      if (next.subarray(row * COLS, (row + 1) * COLS).every(Boolean)) fullRows.add(row);
+    }
+    for (const [, cy] of cells) if (fullRows.has(y + cy)) eroded += 1;
     for (let row = ROWS - 1; row >= 0; row -= 1) {
       let full = true;
       for (let col = 0; col < COLS; col += 1) {
@@ -187,10 +192,6 @@
       }
       if (full) {
         cleared += 1;
-        // how much of the piece we just placed disappears with this line
-        for (const [cx, cy] of cells) {
-          if (y + cy === row) eroded += 1;
-        }
         for (let r = row; r > 0; r -= 1) next.copyWithin(r * COLS, (r - 1) * COLS, r * COLS);
         next.fill(0, 0, COLS);
         row += 1;
@@ -343,17 +344,29 @@
   };
 
   const KICKS_I = {
-    '0>1': [[0, 0], [-2, 0], [1, 0], [-2, -1], [1, 2]],
-    '1>0': [[0, 0], [2, 0], [-1, 0], [2, 1], [-1, -2]],
+    '0>1': [[0, 0], [1, 0], [-2, 0], [-2, -1], [1, 2]],
+    '1>0': [[0, 0], [-1, 0], [2, 0], [-1, -2], [2, 1]],
     '1>2': [[0, 0], [-1, 0], [2, 0], [-1, 2], [2, -1]],
-    '2>1': [[0, 0], [1, 0], [-2, 0], [1, -2], [-2, 1]],
+    '2>1': [[0, 0], [-2, 0], [1, 0], [-2, 1], [1, -2]],
     '2>3': [[0, 0], [2, 0], [-1, 0], [2, 1], [-1, -2]],
-    '3>2': [[0, 0], [-2, 0], [1, 0], [-2, -1], [1, 2]],
+    '3>2': [[0, 0], [1, 0], [-2, 0], [1, 2], [-2, -1]],
     '3>0': [[0, 0], [1, 0], [-2, 0], [1, -2], [-2, 1]],
-    '0>3': [[0, 0], [-1, 0], [2, 0], [-1, 2], [2, -1]],
+    '0>3': [[0, 0], [-1, 0], [2, 0], [2, -1], [-1, 2]],
   };
 
   const kickTable = (name) => (name === 'I' ? KICKS_I : KICKS_JLSTZ);
+
+  const rotateState = (board, name, st, dir) => {
+    const rot = (st.rot + dir + 4) % 4;
+    const from = OFFSETS[name][st.rot];
+    const to = OFFSETS[name][rot];
+    for (const [kx, ky] of kickTable(name)[`${st.rot}>${rot}`] || [[0, 0]]) {
+      const x = st.x + to[0] - from[0] + kx;
+      const y = st.y + to[1] - from[1] - ky;
+      if (y >= -3 && !collides(board, cellsFor(name, rot), x, y)) return { rot, x, y };
+    }
+    return null;
+  };
 
   /**
    * All placements the piece can actually reach *while it is falling*, found by
@@ -374,32 +387,46 @@
     return 0;
   };
 
-  const placements = (board, name) => {
+  const placements = (board, name, start = { rot: 0, col: name === 'O' ? 4 : 3, row: 0 }) => {
     const id = NAMES.indexOf(name) + 1;
-    const kicks = kickTable(name);
-
-    const startState = { rot: 0, x: 3, y: 0, path: [], lastRotate: false };
+    const startState = { rot: start.rot, x: start.col, y: start.row, path: [], lastRotate: false };
     const seen = new Set();
     const queue = [startState];
-    seen.add(`0,3,0`);
-
     const landings = new Map();
-
-    const stateKey = (st) => `${st.rot},${st.x},${st.y}`;
+    const pathCost = (path) => {
+      let grounded = false;
+      return path.reduce((cost, step) => {
+        if (step.drop) grounded = true;
+        return cost + (grounded ? 10 : 1);
+      }, 0);
+    };
+    const stateKey = (st) => `${st.rot},${st.x},${st.y},${Number(st.lastRotate)}`;
     const fits = (rot, x, y) => !collides(board, cellsFor(name, rot), x, y);
+    if (!fits(startState.rot, startState.x, startState.y)) return [];
+    seen.add(stateKey(startState));
+    const enqueue = (st, next, step, lastRotate) => {
+      const candidate = { ...next, path: st.path.concat(step), lastRotate };
+      const key = stateKey(candidate);
+      if (!seen.has(key)) {
+        seen.add(key);
+        queue.push(candidate);
+      }
+    };
 
-    while (queue.length) {
-      const st = queue.shift();
+    for (let head = 0; head < queue.length; head += 1) {
+      const st = queue[head];
       const cells = cellsFor(name, st.rot);
 
       // Every reachable state also implies its hard-drop landing.
       if (fits(st.rot, st.x, st.y)) {
         let y = st.y;
         while (!collides(board, cells, st.x, y + 1)) y += 1;
-        const key = `${st.rot},${st.x},${y}`;
-        if (!landings.has(key)) {
-          landings.set(key, { rot: st.rot, col: st.x, row: y, path: st.path, lastRotate: st.lastRotate });
+        const spin = name === 'T' && st.lastRotate && y === st.y && isTSpin(board, cells, st.x, y);
+        const key = `${st.rot},${st.x},${y},${Number(spin)}`;
+        if (!landings.has(key) || pathCost(st.path) < pathCost(landings.get(key).path)) {
+          landings.set(key, { rot: st.rot, col: st.x, row: y, path: st.path, spin });
         }
+        if (y > st.y) enqueue(st, { rot: st.rot, x: st.x, y }, { drop: true }, false);
       }
 
       // horizontal moves
@@ -407,54 +434,37 @@
         const nx = st.x + dx;
         if (nx < -2 || nx > COLS + 1) continue;
         if (!fits(st.rot, nx, st.y)) continue;
-        const key = `${st.rot},${nx},${st.y}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        queue.push({ rot: st.rot, x: nx, y: st.y, path: st.path.concat({ move: dx }), lastRotate: false });
+        enqueue(st, { rot: st.rot, x: nx, y: st.y }, { move: dx }, false);
       }
 
       // rotations (with kicks); a kick may push the piece down into a slot
       for (const dir of [1, 3]) {
-        const toRot = (st.rot + dir) % 4;
-        const table = kicks[`${st.rot}>${toRot}`] || [[0, 0]];
-        for (const [kx, ky] of table) {
-          const nx = st.x + kx;
-          const ny = st.y - ky; // wiki y is up, board y is down
-          if (ny < -2 || ny > ROWS - 1) continue;
-          if (nx < -2 || nx > COLS + 1) continue;
-          if (!fits(toRot, nx, ny)) continue;
-          const key = `${toRot},${nx},${ny}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          queue.push({
-            rot: toRot,
-            x: nx,
-            y: ny,
-            path: st.path.concat({ rotate: dir === 1 ? 'cw' : 'ccw' }),
-            lastRotate: true,
-          });
-        }
+        if (name === 'O') continue;
+        const next = rotateState(board, name, st, dir);
+        if (next) enqueue(st, next, { rotate: dir === 1 ? 'cw' : 'ccw' }, true);
       }
     }
 
     const out = [];
     for (const landing of landings.values()) {
       const cells = cellsFor(name, landing.rot);
+      if (landing.row < 0) continue;
       if (collides(board, cells, landing.col, landing.row)) continue;
       const result = place(board, cells, landing.col, landing.row, id);
       // The client counts a spin only if the last movement was a rotation *and* the
       // three-corner rule holds at the final position.
-      const spin = name === 'T' && landing.lastRotate && isTSpin(board, cells, landing.col, landing.row);
+      const spin = landing.spin;
       const pieceHeight = Math.max(...cells.map((c) => c[1])) + 1;
       const landingHeight = ROWS - landing.row - pieceHeight / 2;
       out.push({
-        rot: repRot(name, landing.rot),
+        rot: landing.rot,
         col: landing.col,
         row: landing.row,
         cleared: result.cleared,
         eroded: result.eroded,
         spin,
         path: landing.path,
+        maxHeight: maxHeightOf(result.board),
         score: evaluate(result.board, result.cleared, result.eroded, landingHeight, spin),
       });
     }
@@ -463,7 +473,7 @@
     return out;
   };
 
-  const chooseAction = (board, name, hold) => {
+  const chooseAction = (board, name, hold, start, canHold = true) => {
     const height = maxHeightOf(board);
     const pick = (opts) => {
       if (!opts.length) return null;
@@ -485,13 +495,46 @@
       return opts[0];
     };
 
-    let best = pick(placements(board, name));
+    let best = pick(placements(board, name, start));
     if (!best) return null;
-    if (settings.useHold && hold && hold !== name) {
+    if (settings.useHold && canHold && hold && hold !== name) {
       const alt = pick(placements(board, hold));
       if (alt && alt.score > best.score + 12) return { ...alt, name: hold, useHold: true };
     }
     return { ...best, name, useHold: false };
+  };
+
+  const finessePath = (board, name, start, path) => {
+    if (path.some(step => step.drop)) return path;
+    let st = { rot: start.rot, x: start.col, y: start.row };
+    const out = [];
+    for (let i = 0; i < path.length; i += 1) {
+      const step = path[i];
+      if (step.rotate) {
+        st = rotateState(board, name, st, step.rotate === 'cw' ? 1 : 3);
+        out.push(step);
+        continue;
+      }
+      let count = 1;
+      while (i + count < path.length && path[i + count].move === step.move) count += 1;
+      const cells = cellsFor(name, st.rot);
+      const wall = step.move < 0 ? 0 : COLS - Math.max(...cells.map(([x]) => x)) - 1;
+      const target = st.x + step.move * count;
+      const back = Math.abs(wall - target);
+      let clear = true;
+      for (let x = st.x + step.move; (x - wall) * step.move <= 0; x += step.move) {
+        if (collides(board, cells, x, st.y)) { clear = false; break; }
+      }
+      if (count >= 3 && back + 1 < count && clear) {
+        out.push({ move: step.move, das: true, col: wall });
+        for (let n = 0; n < back; n += 1) out.push({ move: -step.move });
+      } else {
+        out.push(...path.slice(i, i + count));
+      }
+      st = { ...st, x: target };
+      i += count - 1;
+    }
+    return out;
   };
 
   // #endregion engine
@@ -544,12 +587,14 @@
         const w = Math.max(1, Math.round(width));
         const h = Math.max(1, Math.round(height));
         const glY = cv.height - Math.round(y) - h;
+        if (x < 0 || glY < 0 || Math.round(x) + w > cv.width || glY + h > cv.height) return resolve(null);
         const buf = new Uint8Array(w * h * 4);
         try {
           gl.readPixels(Math.round(x), glY, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
         } catch {
           return resolve(null);
         }
+        if (gl.getError() !== gl.NO_ERROR) return resolve(null);
 
         const solid = new Uint8Array(COLS * ROWS);
         const ghost = new Uint8Array(COLS * ROWS);
@@ -635,7 +680,7 @@
   const identifyPiece = (ghost, onlyName) => {
     const cells = [];
     for (let y = 0; y < ROWS; y += 1) for (let x = 0; x < COLS; x += 1) if (ghost[y * COLS + x]) cells.push([x, y]);
-    if (cells.length < 3) return null;
+    if (cells.length !== 4) return null;
 
     let best = null;
     for (const name of NAMES) {
@@ -665,43 +710,50 @@
         }
       }
     }
-    return best && best.matched >= 3 ? best : null;
+    return best && best.matched === 4 && best.extras === 0 ? best : null;
+  };
+
+  const activeRow = (solid, piece) => {
+    const shape = cellsFor(piece.name, piece.rot);
+    const id = NAMES.indexOf(piece.name) + 1;
+    let best = null;
+    let mostVisible = 0;
+    for (let y = -2; y <= piece.row; y += 1) {
+      let visible = 0;
+      if (shape.every(([cx, cy]) => {
+        const py = y + cy;
+        if (py < 0) return true;
+        visible += 1;
+        return py < ROWS && solid[py * COLS + piece.col + cx] === id;
+      }) && visible > mostVisible) {
+        best = y;
+        mostVisible = visible;
+        if (visible === 4) break;
+      }
+    }
+    return best;
   };
 
   /** The active piece is opaque: find the topmost exact shape match at the ghost column. */
   const stripActivePiece = (solid, piece) => {
     const board = Uint8Array.from(solid);
-    const shape = cellsFor(piece.name, piece.rot);
-    const id = NAMES.indexOf(piece.name) + 1;
-    outer: for (let y = 0; y < ROWS; y += 1) {
-      for (const [cx, cy] of shape) {
-        const px = piece.col + cx;
-        const py = y + cy;
-        if (px < 0 || px >= COLS || py >= ROWS || solid[py * COLS + px] !== id) continue outer;
+    const y = activeRow(solid, piece);
+    if (y !== null) {
+      for (const [cx, cy] of cellsFor(piece.name, piece.rot)) {
+        if (y + cy >= 0) board[(y + cy) * COLS + piece.col + cx] = 0;
       }
-      for (const [cx, cy] of shape) board[(y + cy) * COLS + (piece.col + cx)] = 0;
-      return board;
     }
     return board;
   };
 
   // ------------------------------------------------------------------- input
+  const keyFor = (code) => code === 'Space' ? ' ' : code.startsWith('Key') ? code.slice(3).toLowerCase() : code;
   const fireKey = (code, keyCode, key, type) => {
     const event = new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true, composed: true });
     // The client reads the legacy keyCode; synthetic events report 0 unless we force it.
     Object.defineProperty(event, 'keyCode', { get: () => keyCode });
     Object.defineProperty(event, 'which', { get: () => keyCode });
     document.body.dispatchEvent(event);
-  };
-
-  const tap = (action) => {
-    const [code, keyCode] = KEYS[action];
-    fireKey(code, keyCode, code === 'Space' ? ' ' : code, 'keydown');
-    setTimeout(() => fireKey(code, keyCode, code === 'Space' ? ' ' : code, 'keyup'), settings.keyGapMs);
-  };
-
-  const tapMany = (action, count) => {
-    for (let i = 0; i < count; i += 1) setTimeout(() => tap(action), i * (settings.keyGapMs + 4));
   };
 
   // ------------------------------------------------------------------ layout
@@ -742,6 +794,10 @@
     startedAt: 0,
     status: 'idle',
     lastError: null,
+    recoveries: 0,
+    retries: 0,
+    holdMisses: 0,
+    replans: 0,
   };
 
   const stats = () => {
@@ -755,9 +811,15 @@
 
   let pendingPrediction = null;
   let busy = false;
-  let dropPending = false;
-  let dropPendingCount = 0;
-  let lastSolid = -1;
+  let runId = 0;
+  let planned = null;
+  let execution = null;
+  let pendingHold = null;
+  let unconfirmedHold = null;
+  let landingRecovery = null;
+  let lastDropAt = 0;
+  let readLatencyMs = 0;
+  const pressed = new Set();
 
   const solidCount = (board) => {
     let n = 0;
@@ -786,23 +848,109 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   /** One key press. The client needs keyCode/which faked on synthetic events. */
-  const doTap = (action) =>
-    new Promise((resolve) => {
+  const doTap = async (action, token = runId) => {
+      if (!settings.enabled || token !== runId) throw new Error('run cancelled');
       const [code, keyCode] = KEYS[action];
-      const key = code === 'Space' ? ' ' : code;
+      const key = keyFor(code);
+      pressed.add(action);
       fireKey(code, keyCode, key, 'keydown');
-      setTimeout(() => {
+      try {
+        await sleep(settings.tapMs);
+      } finally {
         fireKey(code, keyCode, key, 'keyup');
-        setTimeout(resolve, 1);
-      }, settings.tapMs);
-    });
+        pressed.delete(action);
+      }
+      if (settings.keyGapMs > 0) await sleep(settings.keyGapMs);
+      if (!settings.enabled || token !== runId) throw new Error('run cancelled');
+  };
 
   /** Read the board and identify what is falling, in one shot. */
-  const readState = async (cv, gl, rect) => {
+  const observeBoard = (board, fallback, baseline) => {
+    let piece = identifyPiece(board.ghost);
+    if (!piece && fallback) {
+      const y = activeRow(board.solid, fallback);
+      const shape = cellsFor(fallback.name, fallback.rot);
+      const landing = new Set(shape.map(([x, y]) => (fallback.row + y) * COLS + fallback.col + x));
+      const active = new Set(shape.filter(([, cy]) => y !== null && y + cy >= 0)
+        .map(([cx, cy]) => (y + cy) * COLS + fallback.col + cx));
+      const ghostFits = board.ghost.every((cell, i) => !cell || landing.has(i));
+      if (y !== null && ghostFits && [...landing].every(i => board.ghost[i] || active.has(i))) piece = fallback;
+    }
+    if (!piece && baseline) {
+      const extras = new Uint8Array(COLS * ROWS);
+      let unchanged = true, id = 0;
+      for (let i = 0; i < baseline.length; i += 1) {
+        if (baseline[i] && baseline[i] !== board.solid[i]) unchanged = false;
+        if (!baseline[i] && board.solid[i]) {
+          if (id && id !== board.solid[i]) unchanged = false;
+          id = board.solid[i];
+          extras[i] = 1;
+        }
+      }
+      const activePiece = unchanged && id >= 1 && id <= NAMES.length ?
+        identifyPiece(extras, NAMES[id - 1]) : null;
+      if (activePiece) {
+        const shape = cellsFor(activePiece.name, activePiece.rot);
+        const row = dropY(baseline, shape, activePiece.col, activePiece.row);
+        const landing = new Set(shape.map(([x, y]) => (row + y) * COLS + activePiece.col + x));
+        // A grounded opaque shape alone could already be locked.
+        if (row > activePiece.row && board.ghost.every((cell, i) => !cell || landing.has(i))) {
+          piece = { ...activePiece, row };
+        }
+      }
+    }
+    let active = piece ? activeRow(board.solid, piece) : null;
+    let settled = piece ? stripActivePiece(board.solid, piece) : null;
+    if (piece && baseline && !sameGrid(settled, baseline)) {
+      const id = NAMES.indexOf(piece.name) + 1;
+      const extras = [];
+      let unchanged = true;
+      for (let i = 0; i < baseline.length; i += 1) {
+        if (baseline[i] && board.solid[i] !== baseline[i]) unchanged = false;
+        if (!baseline[i] && board.solid[i]) {
+          if (board.solid[i] !== id) unchanged = false;
+          extras.push(i);
+        }
+      }
+      // Fractional gravity can sample only part of a piece between two rows.
+      // Never remove known stack cells or unrelated pixels to explain it.
+      const shape = cellsFor(piece.name, piece.rot);
+      if (unchanged && extras.length <= 4) {
+        let fractional = false;
+        for (let y = -2; y <= piece.row; y += 1) {
+          const exact = shape.filter(([, cy]) => y + cy >= 0)
+            .map(([cx, cy]) => (y + cy) * COLS + piece.col + cx);
+          if (extras.length && exact.length === extras.length && exact.every(i => extras.includes(i))) {
+            settled = Uint8Array.from(baseline);
+            active = y;
+            fractional = false;
+            break;
+          }
+          const footprint = new Set();
+          for (const [cx, cy] of shape) {
+            for (const dy of [0, 1]) if (y + cy + dy >= 0) {
+              footprint.add((y + cy + dy) * COLS + piece.col + cx);
+            }
+          }
+          if (extras.every(i => footprint.has(i))) {
+            fractional = true;
+          }
+        }
+        if (fractional) {
+          settled = Uint8Array.from(baseline);
+          active = null;
+        }
+      }
+    }
+    return { board, piece, active, settled };
+  };
+
+  const readState = async (cv, gl, rect, fallback, baseline) => {
+    const started = performance.now();
     const board = await readBoard(cv, gl, rect);
-    if (!board) return null;
-    const piece = identifyPiece(board.ghost);
-    return { board, piece, settled: piece ? stripActivePiece(board.solid, piece) : null };
+    const current = board ? observeBoard(board, fallback, baseline) : null;
+    readLatencyMs = performance.now() - started;
+    return current;
   };
 
   /**
@@ -812,11 +960,10 @@
    * planning on that frame places a piece into a hole that is not there. Waiting
    * for a stable frame is cheap and removes that entire class of blunder.
    */
-  const readStable = async (cv, gl, rect) => {
-    let prev = await readState(cv, gl, rect);
-    for (let i = 0; i < 4; i += 1) {
-      await sleep(12);
-      const next = await readState(cv, gl, rect);
+  const readStable = async (cv, gl, rect, fallback, previous, baseline) => {
+    let prev = previous || await readState(cv, gl, rect, fallback, baseline);
+    for (let i = 0; i < 6; i += 1) {
+      const next = await readState(cv, gl, rect, fallback, baseline);
       if (prev && next && prev.settled && next.settled) {
         let same = true;
         for (let k = 0; k < prev.settled.length; k += 1) {
@@ -825,36 +972,12 @@
             break;
           }
         }
-        if (same) return next;
+        if (same && prev.piece.name === next.piece.name && prev.piece.rot === next.piece.rot &&
+            prev.piece.col === next.piece.col && prev.piece.row === next.piece.row) return next;
       }
       prev = next;
     }
-    return prev && prev.piece ? prev : null;
-  };
-
-  /** Wait until the locked piece shows up on the board (hard drop landed). */
-  const waitForLock = async (cv, gl, rect, before) => {
-    const deadline = performance.now() + 500;
-    while (performance.now() < deadline) {
-      await sleep(12);
-      const board = await readBoard(cv, gl, rect);
-      if (board && solidCount(board.solid) !== before) return true;
-    }
-    return false;
-  };
-
-  /**
-   * What the board must look like after this drop.
-   *
-   * The bot knows the piece, its rotation, its column and where it lands, so the
-   * next board is fully determined. Comparing it with what is actually on screen
-   * afterwards is the difference between "it played a piece" and "it played the
-   * piece it intended to".
-   */
-  const predictBoard = (settled, pieceName, action) => {
-    const cells = cellsFor(pieceName, action.rot);
-    const id = NAMES.indexOf(pieceName) + 1;
-    return place(settled, cells, action.col, action.row, id).board;
+    return null;
   };
 
   const boardDiff = (a, b) => {
@@ -863,139 +986,153 @@
     return n;
   };
 
-  /**
-   * Remove cells that cannot exist: a settled block always hangs off the floor
-   * through other blocks. A cell that is not reachable from the bottom row is a
-   * misread — usually the playfield border or the background art bleeding into
-   * the top row, which used to read as a full row and make the bot think it had
-   * topped out.
-   */
-  const dropFloating = (board) => {
-    const keep = new Uint8Array(board.length);
-    const stack = [];
-    for (let x = 0; x < COLS; x += 1) {
-      const idx = (ROWS - 1) * COLS + x;
-      if (board[idx]) {
-        keep[idx] = 1;
-        stack.push([x, ROWS - 1]);
-      }
-    }
-    while (stack.length) {
-      const [x, y] = stack.pop();
-      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
-        if (nx < 0 || nx >= COLS || ny < 0 || ny >= ROWS) continue;
-        const idx = ny * COLS + nx;
-        if (!board[idx] || keep[idx]) continue;
-        keep[idx] = 1;
-        stack.push([nx, ny]);
-      }
-    }
-    let removed = 0;
-    const out = new Uint8Array(board.length);
-    for (let i = 0; i < board.length; i += 1) {
-      if (board[i] && keep[i]) out[i] = board[i];
-      else if (board[i]) removed += 1;
-    }
-    return { board: out, removed };
-  };
-
   const sameGrid = (a, b) => {
     for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
     return true;
   };
 
-  /** Compress a BFS path: consecutive same-direction moves / rotations merge. */
-  const compressPath = (path) => {
-    const out = [];
-    for (const step of path || []) {
-      const last = out[out.length - 1];
-      if (step.move) {
-        if (last && last.move && Math.sign(last.move) === Math.sign(step.move)) last.move += step.move;
-        else out.push({ move: step.move });
-      } else if (step.rotate) {
-        if (last && last.rotate === step.rotate) last.count += 1;
-        else out.push({ rotate: step.rotate, count: 1 });
+  const matchesLanding = (current, expected, settled) =>
+    current && current.piece && current.piece.name === expected.name &&
+    current.piece.rot === expected.rot && current.piece.col === expected.col &&
+    current.piece.row === expected.row && sameGrid(current.settled, settled);
+
+  const placementResult = (action, settled) =>
+    place(settled, cellsFor(action.name, action.rot), action.col, action.row, NAMES.indexOf(action.name) + 1);
+
+  const expectLock = (action, result, spin = action.spin) => {
+    pendingPrediction = { board: result.board, cleared: result.cleared, spin,
+      deadline: performance.now() + 1500 };
+  };
+
+  /** Retain the target unless the observed position cannot safely reach it. */
+  const repairRoute = (current) => {
+    if (!current || !current.piece || !execution || current.piece.name !== planned.name ||
+        !sameGrid(current.settled, execution.settled)) return false;
+    const pending = execution.pending;
+    const knownRot = pending && repRot(planned.name, pending.next.rot) === current.piece.rot ?
+      pending.next.rot : execution.st.rot;
+    const rot = repRot(planned.name, knownRot) === current.piece.rot ? knownRot : current.piece.rot;
+    if (current.active === null) {
+      if (!execution.repairSince) execution.repairSince = performance.now();
+      if (performance.now() - execution.repairSince < 500) {
+        state.status = 'confirming fractional vision before route recovery';
+        return false;
       }
+      const cells = cellsFor(planned.name, rot);
+      if (collides(execution.settled, cells, current.piece.col, current.piece.row) ||
+          !collides(execution.settled, cells, current.piece.col, current.piece.row + 1)) {
+        state.status = 'waiting for a legal supported ghost landing';
+        return false;
+      }
+      planned = { ...planned, rot, col: current.piece.col, row: current.piece.row,
+        path: [], spin: false, useHold: false };
+      execution.st = { ...execution.st, rot, x: current.piece.col };
+      execution.index = 0;
+      execution.pending = null;
+      execution.repairSince = 0;
+      state.replans += 1;
+      state.status = 'fractional vision recovered: verifying the observed landing';
+      console.warn('[Tetris Solo Bot] Persistent fractional vision; adopting the verified supported ghost landing');
+      return true;
     }
-    return out;
+    execution.repairSince = 0;
+    const start = { rot,
+      col: current.piece.col, row: current.active };
+    const route = placements(execution.settled, planned.name, start).find(option =>
+      option.col === planned.col && option.row === planned.row &&
+      option.rot === planned.rot && (!planned.spin || option.spin));
+    if (!route) {
+      const replacement = chooseAction(execution.settled, planned.name, null, start, false);
+      if (!replacement) {
+        state.status = 'no reachable landing / check visual settings';
+        return false;
+      }
+      planned = replacement;
+      state.replans += 1;
+      state.status = 'original target unreachable: using a verified reachable landing';
+      console.warn('[Tetris Solo Bot] Original target unreachable; replanning from observed position', start);
+    } else {
+      planned = { ...planned, path: route.path };
+      state.status = 'input recovered: continuing the same target';
+    }
+    if (settings.wallDAS) planned.path = finessePath(execution.settled, planned.name, start, planned.path);
+    execution.st = { rot: start.rot, x: start.col, y: start.row };
+    execution.index = 0;
+    execution.pending = null;
+    return true;
   };
 
-  const tapMove = async (delta) => {
-    const n = Math.min(9, Math.abs(delta));
-    for (let i = 0; i < n; i += 1) await doTap(delta > 0 ? 'right' : 'left');
-    return n;
+  const naturalLock = (current, action, settled, start) => {
+    const target = placementResult(action, settled);
+    if (sameGrid(current.settled, target.board)) {
+      expectLock(action, target, false);
+      return true;
+    }
+    const landing = placements(settled, action.name, start).find(option =>
+      sameGrid(current.settled, placementResult({ ...option, name: action.name }, settled).board));
+    if (!landing) return false;
+    const actual = { ...landing, name: action.name };
+    expectLock(actual, placementResult(actual, settled), false);
+    state.recoveries += 1;
+    state.status = 'verifying an unexpected natural lock; continuing with the next piece';
+    console.warn('[Tetris Solo Bot] Verified natural lock at a different landing', actual.col, actual.row);
+    return true;
   };
 
-  const tapRotateSteps = async (key, count) => {
-    for (let i = 0; i < count; i += 1) await doTap(key);
-    return count;
+  const inputPending = (current) => {
+    const pending = execution.pending;
+    state.lastInput = { step: pending.step, expected: pending.expected, actual: current && current.piece,
+      ghostCells: current && solidCount(current.board.ghost), active: current && current.active,
+      boardDiff: current && current.settled && boardDiff(current.settled, execution.settled) };
+    state.status = 'waiting for input / rendered-piece confirmation';
+    if (!pending.reported) {
+      pending.reported = true;
+      state.misses += 1;
+      state.recoveries += 1;
+      console.warn('[Tetris Solo Bot] Input not yet confirmed; retaining target', state.lastInput);
+    }
   };
 
-  /**
-   * Read the hold slot by colour.
-   *
-   * The hold preview is a solid piece in one of the seven palette colours, so the
-   * colour alone identifies it — no shape fitting needed. The box sits just left
-   * of the playfield and is derived from the calibrated playfield rect.
-   */
-  /**
-   * Read the first NEXT preview.
-   *
-   * The previews are bright solid colours, so the colour identifies the piece.
-   * Knowing the next piece lets the bot (a) check that the ghost it just
-   * identified is plausible and (b) prefer the queue over the ghost when they
-   * disagree — the ghost can be partly hidden behind a tall stack, the queue
-   * never is.
-   */
-  const readNext = (cv, gl, rect) =>
-    new Promise((resolve) => {
-      requestAnimationFrame(() => {
-        const x = Math.round(rect.x + rect.width * 1.08);
-        const y = Math.round(rect.y + rect.height * 0.02);
-        const w = Math.round(rect.width * 0.55);
-        const h = Math.round(rect.height * 0.16);
-        if (x < 0 || y < 0 || w < 8 || h < 8 || x + w > cv.width || y + h > cv.height) return resolve(null);
-        const buf = new Uint8Array(w * h * 4);
-        try {
-          gl.readPixels(x, cv.height - y - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        } catch {
-          return resolve(null);
+  /** Keep the target fixed while soft-dropping through an unstable landing. */
+  const recoverLanding = async (cv, gl, rect, recovery, token) => {
+    const [code, keyCode] = KEYS.softDrop;
+    if (!settings.enabled || token !== runId) return null;
+    let previous = await readState(cv, gl, rect, recovery.expected, recovery.settled);
+    const initial = await readState(cv, gl, rect, recovery.expected, recovery.settled);
+    if (!settings.enabled || token !== runId) return null;
+    if (initial && previous && initial.settled && previous.settled &&
+        sameGrid(initial.settled, recovery.result.board) &&
+        sameGrid(previous.settled, recovery.result.board)) return { locked: true };
+    if (initial && previous && previous.piece &&
+        matchesLanding(initial, previous.piece, previous.settled) &&
+        !matchesLanding(initial, recovery.expected, recovery.settled)) return { reroute: true, current: initial };
+    if (initial && initial.piece && !matchesLanding(initial, recovery.expected, recovery.settled)) return null;
+    pressed.add('softDrop');
+    fireKey(code, keyCode, code, 'keydown');
+    previous = initial;
+    try {
+      const deadline = performance.now() + 1200;
+      do {
+        const current = await readState(cv, gl, rect, recovery.expected, recovery.settled);
+        if (!settings.enabled || token !== runId) return null;
+        if (current && previous && current.settled && previous.settled) {
+          if (sameGrid(current.settled, recovery.result.board) &&
+              sameGrid(previous.settled, recovery.result.board)) return { locked: true };
+          if (matchesLanding(current, recovery.expected, recovery.settled) &&
+              matchesLanding(previous, recovery.expected, recovery.settled)) return { current };
+          if (previous.piece && matchesLanding(current, previous.piece, previous.settled) &&
+              !matchesLanding(current, recovery.expected, recovery.settled)) return { reroute: true, current };
         }
+        previous = current;
+      } while (performance.now() < deadline);
+      return null;
+    } finally {
+      fireKey(code, keyCode, code, 'keyup');
+      pressed.delete('softDrop');
+    }
+  };
 
-        let sr = 0;
-        let sg = 0;
-        let sb = 0;
-        let n = 0;
-        for (let i = 0; i < buf.length; i += 4) {
-          const r = buf[i];
-          const g = buf[i + 1];
-          const b = buf[i + 2];
-          const mx = Math.max(r, g, b);
-          if (mx < 60 || mx - Math.min(r, g, b) < 45) continue;
-          sr += r;
-          sg += g;
-          sb += b;
-          n += 1;
-        }
-        if (n < 120) return resolve(null);
-
-        const mean = [sr / n, sg / n, sb / n];
-        const len = Math.hypot(...mean) || 1;
-        let bestName = null;
-        let bestCos = 0;
-        for (const [id, colour] of Object.entries(settings.palette)) {
-          const cLen = Math.hypot(...colour) || 1;
-          const cos = (mean[0] * colour[0] + mean[1] * colour[1] + mean[2] * colour[2]) / (len * cLen);
-          if (cos > bestCos) {
-            bestCos = cos;
-            bestName = NAMES[Number(id) - 1] || null;
-          }
-        }
-        state.nextRaw = { n, mean: mean.map((v) => Math.round(v)), cos: +bestCos.toFixed(4) };
-        resolve(bestCos >= 0.99 ? bestName : null);
-      });
-    });
-
+  /** Diagnostic only: locked HOLD previews can be gray, so play tracks swaps. */
   const readHold = (cv, gl, rect) =>
     new Promise((resolve) => {
       requestAnimationFrame(() => {
@@ -1067,209 +1204,324 @@
     }
     const rect = startRect();
     if (!rect) return;
+    if (settings.rectSize && (settings.rectSize.width !== cv.width || settings.rectSize.height !== cv.height)) {
+      state.status = 'canvas resized: recalibrate (F3)';
+      return;
+    }
 
     busy = true;
+    const token = runId;
     const started = performance.now();
     try {
-      const readStart = performance.now();
-      let board = await readBoard(cv, gl, rect);
-      if (!board) {
-        state.status = 'read failed';
-        return;
-      }
-      // A frame taken mid line-clear is a half-erased board. Require two reads
-      // that agree before believing it (speed is not the goal here).
-      for (let i = 0; i < 2; i += 1) {
-        await sleep(16);
-        const next = await readBoard(cv, gl, rect);
-        if (!next) break;
-        if (!sameGrid(board.solid, next.solid)) {
-          board = next;
-          continue;
-        }
-        board = next;
-        break;
-      }
-      state.readMs = Math.round(performance.now() - readStart);
-      if (!state.startedAt) state.startedAt = performance.now();
-
-      // The previous hard drop may still be in the air. One compare replaces the
-      // old "poll the board until it changes" loop, which cost 100ms+ per piece.
-      if (dropPending) {
-        if (solidCount(board.solid) === dropPendingCount) {
-          state.status = 'waiting for lock';
+      if (landingRecovery) {
+        state.status = 'unstable landing: soft-drop recovery';
+        const recovery = landingRecovery;
+        const recovered = await recoverLanding(cv, gl, rect, recovery, token);
+        if (!settings.enabled || token !== runId) return;
+        if (!recovered) return;
+        if (recovered.reroute) {
+          landingRecovery = null;
+          repairRoute(recovered.current);
           return;
         }
-        dropPending = false;
-      }
-
-      let piece = identifyPiece(board.ghost);
-      // The queue says which piece is about to spawn. If the ghost disagrees it
-      // is because the silhouette is partly hidden behind a tall stack, so trust
-      // the queue and refit the ghost restricted to that piece.
-      if (settings.useQueue && state.expected && (!piece || piece.name !== state.expected)) {
-        const forced = identifyPiece(board.ghost, state.expected);
-        if (forced) {
-          piece = forced;
-          state.ghostOverridden = (state.ghostOverridden || 0) + 1;
+        if (!recovered.locked) {
+          if (recovery.action.spin && recovered.current.active !== recovery.action.row) return;
+          lastDropAt = performance.now();
+          await doTap('hardDrop', token);
         }
-      }
-      if (!piece) {
-        state.status = 'waiting for a piece';
-        state.pieceStart = 0;
+        expectLock(recovery.action, recovery.result);
+        landingRecovery = null;
+        state.pieceMs = Math.round(performance.now() - state.pieceStart);
         return;
       }
-      if (!state.pieceStart) state.pieceStart = performance.now();
-
-      const stripped = stripActivePiece(board.solid, piece);
-      const cleaned = dropFloating(stripped);
-      const settled = cleaned.board;
-      state.floating = cleaned.removed;
-      if (state.pieces === 0 && solidCount(settled) === 0) state.hold = null;
-
-      // Did the previous piece land exactly where it was aimed?
+      const readStart = performance.now();
+      const baseline = pendingPrediction ? pendingPrediction.board :
+        (execution ? execution.settled : pendingHold && pendingHold.settled);
+      const fallback = pendingPrediction ? null :
+        (execution && execution.pending ? execution.pending.expected : pendingHold && pendingHold.before);
+      let current = await readStable(cv, gl, rect, fallback, undefined, baseline);
+      state.readMs = Math.round(performance.now() - readStart);
+      if (!settings.enabled || token !== runId) return;
+      if (!current) {
+        state.status = pendingHold ? 'waiting for HOLD respawn / readable frames' :
+          (execution ? 'waiting for rendered-piece confirmation' : 'waiting for stable piece / check visual settings');
+        return;
+      }
+      const { piece, settled } = current;
       if (pendingPrediction) {
-        // Only look at the rows the piece landed in: the spawn area legitimately
-        // differs (the next piece is already sitting there).
-        const from = Math.max(0, (pendingPrediction.from - 1) * COLS);
-        let diff = 0;
-        for (let i = from; i < settled.length; i += 1) {
-          if (settled[i] !== pendingPrediction.board[i]) diff += 1;
-        }
-        if (diff > 0) {
+        const diff = boardDiff(settled, pendingPrediction.board);
+        if (diff) {
+          if (performance.now() < pendingPrediction.deadline) {
+            state.status = 'waiting for verified lock';
+            return;
+          }
           state.mismatches += 1;
           state.lastMismatch = diff;
+          throw new Error(`lock mismatch: ${diff} cells; stopped for recalibration`);
         }
+        state.pieces += 1;
+        state.lines += pendingPrediction.cleared;
+        if (pendingPrediction.spin) state.spins += 1;
         pendingPrediction = null;
+        planned = null;
+        execution = null;
+        unconfirmedHold = null;
+        state.holdAvailable = true;
       }
-
+      if (pendingHold) {
+        const hold = pendingHold;
+        if (!sameGrid(settled, hold.settled)) {
+          const landing = { ...hold.before, spin: false };
+          const result = placementResult(landing, hold.settled);
+          if (sameGrid(settled, result.board) || naturalLock(current, landing, hold.settled,
+            { rot: hold.before.rot, col: hold.before.col, row: hold.active === null ? -2 : hold.active })) {
+            if (!pendingPrediction) expectLock(landing, result);
+            pendingHold = null;
+            state.holdMisses += 1;
+            state.status = 'verifying natural lock while hold was pending';
+            console.warn('[Tetris Solo Bot] Piece locked while hold was pending; verifying before continuing');
+            return;
+          }
+          if (performance.now() >= hold.deadline + 1000) {
+            state.mismatches += 1;
+            throw new Error('unrecognized stack change during HOLD: check calibration / restart the solo game');
+          }
+          state.status = 'waiting for stack / hold animation to settle';
+          return;
+        }
+        const changed = piece.name !== hold.before.name ||
+          (current.active !== null && hold.active !== null && current.active < hold.active - 1) ||
+          piece.col !== hold.before.col || piece.rot !== hold.before.rot;
+        if (changed) {
+          state.hold = hold.before.name;
+          state.seeded = true;
+          state.holds += 1;
+          pendingHold = null;
+        } else if (performance.now() >= hold.deadline) {
+          state.holdMisses += 1;
+          state.status = 'hold unconfirmed: playing this piece without another hold';
+          console.warn('[Tetris Solo Bot] Hold unconfirmed; skipping further hold attempts for this piece');
+          pendingHold = null;
+          unconfirmedHold = hold;
+        } else {
+          state.status = 'waiting for hold / respawn confirmation';
+          return;
+        }
+      }
+      if (execution) {
+        const result = placementResult(planned, execution.settled);
+        if (sameGrid(settled, result.board)) {
+          const pending = execution.pending;
+          const last = planned.path[planned.path.length - 1];
+          const spin = planned.spin && last && last.rotate &&
+            ((execution.index === planned.path.length && execution.st.y === planned.row) ||
+              (pending && pending.step.rotate && execution.index === planned.path.length - 1 &&
+                pending.next.y === planned.row));
+          expectLock(planned, result, !!spin);
+          return;
+        }
+        if (!sameGrid(settled, execution.settled)) {
+          if (naturalLock(current, planned, execution.settled, execution.origin)) return;
+          if (!execution.changedAt) execution.changedAt = performance.now();
+          if (performance.now() - execution.changedAt >= 1500) {
+            state.mismatches += 1;
+            throw new Error('unrecognized stack change: check calibration / restart the solo game');
+          }
+          state.status = 'checking a stack change for a natural lock';
+          return;
+        }
+        execution.changedAt = 0;
+        if (piece.name !== planned.name) {
+          if (unconfirmedHold && unconfirmedHold.before.name === planned.name &&
+              sameGrid(settled, unconfirmedHold.settled)) {
+            state.hold = unconfirmedHold.before.name;
+            state.seeded = true;
+            state.holds += 1;
+          } else {
+            state.hold = null;
+            state.seeded = false;
+          }
+          state.holdAvailable = false;
+          state.recoveries += 1;
+          console.warn('[Tetris Solo Bot] Active piece changed on an unchanged stack; discarding stale execution');
+          unconfirmedHold = null;
+          execution = null;
+          planned = null;
+        } else if (execution.pending) {
+          const pending = execution.pending;
+          if (matchesLanding(current, pending.expected, settled) &&
+              (!pending.step.drop || current.active === pending.next.y)) {
+            execution.st = { ...pending.next, y: current.active === null ? pending.next.y : current.active };
+            execution.index += 1;
+            execution.pending = null;
+          } else if (matchesLanding(current, pending.before, settled)) {
+            if (performance.now() - pending.sentAt < 80) {
+              state.status = 'waiting before retrying the unacknowledged input';
+              return;
+            }
+            // Two stable reads prove the previous tap was not applied.
+            state.retries += 1;
+            execution.pending = null;
+            if (current.active !== null) execution.st.y = current.active;
+          } else {
+            repairRoute(current);
+            return;
+          }
+        }
+      }
       const metrics = boardMetrics(settled);
       state.height = metrics.height;
       state.holes = metrics.holes;
-
-      if (lastSolid >= 0) {
-        const cleared = Math.max(0, Math.round((lastSolid + 4 - solidCount(settled)) / 10));
-        if (cleared > 0) state.lines += cleared;
-        lastSolid = -1;
-      }
-
-      // The hold slot is tracked, not read: the bot owns every hold, so the slot
-      // content is exactly the last piece it put there. Reading it from pixels
-      // was both slow (an extra frame per tick) and unreliable (the preview is
-      // dim and sits on top of the background art).
-      const hold = settings.useHold ? state.hold : null;
-
-      const action = chooseAction(settled, piece.name, hold);
-      if (!action) {
-        state.status = 'no placement';
-        return;
-      }
-
-      // An empty slot means the first hold is a gamble on an unknown next piece.
-      // Seed it once so the planner knows what is in there from then on.
-      if (settings.useHold && !state.hold && !state.seeded && state.pieces >= 1) {
-        state.seeded = true;
-        state.status = `seed hold with ${piece.name}`;
-        await doTap('hold');
-        state.holds += 1;
-        state.hold = piece.name;
-        await sleep(settings.holdDelayMs);
-        return;
-      }
-
-      if (action.useHold) {
-        state.status = `hold ${piece.name} → ${action.name}`;
-        await doTap('hold');
-        state.holds += 1;
-        // Swapping puts the current piece into the slot.
-        state.hold = piece.name;
-        await sleep(settings.holdDelayMs);
-        return;
-      }
-
-      state.status = `${piece.name}${action.spin ? ' T-SPIN' : ''} → r${action.rot} c${action.col}`;
-
-      // While the piece is still at spawn the planner's own path is exact (it
-      // includes the kicks), so replay it instead of measuring after every key.
-      const atSpawn = piece.rot === 0 && piece.col === 3;
-      const path = action.spin && atSpawn && action.path && action.path.length ? compressPath(action.path) : null;
-
-      if (path) {
-        for (const step of path) {
-          if (step.move) await tapMove(step.move);
-          else await tapRotateSteps(step.rotate === 'cw' ? 'rotateCW' : 'rotateCCW', step.count);
-        }
-      } else {
-        const cw = (action.rot - piece.rot + 4) % 4;
-        await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
-        await tapMove(action.col - piece.col);
-      }
-
-      // Accuracy gate: read back, correct, read again. The drop is only issued
-      // once the ghost confirms the piece is on the planned rotation and column.
-      // If it never lines up, the piece is left to fall on its own rather than
-      // being slammed into a column nobody asked for.
-      let aligned = false;
-      let confirmed = null;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const check = await readBoard(cv, gl, rect);
-        const now = check && identifyPiece(check.ghost);
-        if (!now || now.name !== piece.name) {
-          state.status = 'piece vanished';
+      if (!execution) state.pieceStart = performance.now();
+      // Spawn cells can be entirely above the visible field. Their ghost still
+      // identifies them; low-stack paths are verified again after every input.
+      const startRow = current.active === null ? -2 : current.active;
+      if (!planned) {
+        if (settings.useHold && state.holdAvailable && state.hold === null && !state.seeded && state.pieces >= 1) {
+          pendingHold = { before: piece, active: current.active, settled, deadline: performance.now() + 500 };
+          state.holdAvailable = false;
+          await doTap('hold', token);
           return;
         }
-        const rotOk = now.rot === action.rot;
-        const colOk = now.col === action.col;
-        if (rotOk && colOk) {
-          aligned = true;
-          confirmed = now;
-          break;
-        }
-        if (!rotOk) {
-          const cw = (action.rot - now.rot + 4) % 4;
-          await tapRotateSteps(cw <= 2 ? 'rotateCW' : 'rotateCCW', cw <= 2 ? cw : 4 - cw);
-        }
-        if (!colOk) await tapMove(action.col - now.col);
-        await sleep(8);
+        planned = chooseAction(settled, piece.name, state.hold,
+          { rot: piece.rot, col: piece.col, row: startRow }, state.holdAvailable);
       }
-      if (!aligned) {
-        state.misses += 1;
-        state.status = 'not aligned — left to fall';
+      const action = planned;
+      if (!action) {
+        state.status = 'waiting for a visible, reachable starting position';
         return;
       }
-
-      // Read the queue *before* the drop: at this moment its first preview is
-      // exactly the piece that will spawn next.
-      if (settings.useQueue) {
-        const upcoming = await readNext(cv, gl, rect);
-        if (upcoming) state.expected = upcoming;
+      if (action.useHold) {
+        pendingHold = { before: piece, active: current.active, settled, deadline: performance.now() + 500 };
+        state.holdAvailable = false;
+        planned = null;
+        await doTap('hold', token);
+        return;
       }
-
-      const before = solidCount(settled);
-      try {
-        const landingRow = confirmed && typeof confirmed.row === 'number' ? confirmed.row : action.row;
-        pendingPrediction = {
-          board: predictBoard(settled, piece.name, { rot: action.rot, col: action.col, row: landingRow }),
-          from: landingRow,
-        };
-      } catch {
-        pendingPrediction = null;
+      if (!execution) {
+        execution = { index: 0, st: { rot: piece.rot, x: piece.col, y: startRow },
+          origin: { rot: piece.rot, col: piece.col, row: startRow }, settled, pending: null };
+        if (settings.wallDAS) action.path = finessePath(settled, piece.name, execution.origin, action.path);
       }
-      state.pieces += 1;
-      if (action.spin) state.spins += 1;
-      await doTap('hardDrop');
-      if (state.pieceStart) {
-        state.pieceMs = Math.round(performance.now() - state.pieceStart);
-        state.pieceStart = 0;
+      state.status = `${piece.name}${action.spin ? ' T-SPIN' : ''} → r${action.rot} c${action.col}`;
+      let st = execution.st;
+      for (; execution.index < action.path.length; execution.index += 1) {
+        const step = action.path[execution.index];
+        if (!settings.enabled || token !== runId) return;
+        let next;
+        if (step.move) next = { ...st, x: step.das ? step.col : st.x + step.move };
+        else if (step.rotate) next = rotateState(settled, piece.name, st, step.rotate === 'cw' ? 1 : 3);
+        else {
+          let y = st.y;
+          while (!collides(settled, cellsFor(piece.name, st.rot), st.x, y + 1)) y += 1;
+          next = { ...st, y };
+        }
+        if (!next) {
+          repairRoute(current);
+          return;
+        }
+        let row = next.y;
+        while (!collides(settled, cellsFor(piece.name, next.rot), next.x, row + 1)) row += 1;
+        const expected = { name: piece.name, rot: repRot(piece.name, next.rot), col: next.x, row };
+        execution.pending = { step, next, expected, before: current.piece, sentAt: performance.now() };
+        if (step.drop) {
+          const [code, keyCode] = KEYS.softDrop;
+          pressed.add('softDrop');
+          fireKey(code, keyCode, code, 'keydown');
+          try {
+            const deadline = performance.now() + 1200;
+            do {
+              current = await readState(cv, gl, rect, expected, settled);
+              if (!settings.enabled || token !== runId) return;
+              if (current && current.active === next.y) break;
+            } while (performance.now() < deadline);
+          } finally {
+            fireKey(code, keyCode, code, 'keyup');
+            pressed.delete('softDrop');
+          }
+          if (!settings.enabled || token !== runId) return;
+          if (!current || current.active !== next.y) {
+            inputPending(current);
+            return;
+          }
+          if (settings.keyGapMs > 0) await sleep(settings.keyGapMs);
+        } else {
+          const input = step.move ? (step.move > 0 ? 'right' : 'left') :
+            (step.rotate === 'cw' ? 'rotateCW' : 'rotateCCW');
+          const [code, keyCode] = KEYS[input];
+          pressed.add(input);
+          fireKey(code, keyCode, keyFor(code), 'keydown');
+          try {
+            const deadline = performance.now() + (step.das ? 1000 : 100);
+            for (let attempt = 0; step.das ? performance.now() < deadline : attempt < 3; attempt += 1) {
+              current = await readState(cv, gl, rect, expected, settled);
+              if (!settings.enabled || token !== runId) return;
+              if (matchesLanding(current, expected, settled)) break;
+              if (current && current.settled && !sameGrid(current.settled, settled)) break;
+            }
+          } finally {
+            fireKey(code, keyCode, keyFor(code), 'keyup');
+            pressed.delete(input);
+          }
+          if (settings.keyGapMs > 0) await sleep(settings.keyGapMs);
+        }
+        if (!current || !current.piece || current.piece.name !== expected.name || current.piece.rot !== expected.rot ||
+            current.piece.col !== expected.col || current.piece.row !== expected.row ||
+            !sameGrid(current.settled, settled)) {
+          inputPending(current);
+          return;
+        }
+        st = { ...next, y: current.active === null ? next.y : current.active };
+        execution.st = st;
+        execution.pending = null;
       }
-      lastSolid = before;
-      dropPending = true;
-      dropPendingCount = before;
+      const expected = { name: piece.name, rot: repRot(piece.name, action.rot),
+        col: action.col, row: action.row };
+      const result = placementResult(action, settled);
+      let confirmed = await readStable(cv, gl, rect, expected, current, settled);
+      if (!settings.enabled || token !== runId) return;
+      if (settings.targetPPM > 0 && matchesLanding(confirmed, expected, settled) && !action.path.some(step => step.drop)) {
+        // Reserve the measured time for the final rendered acknowledgement.
+        const delay = 60000 / settings.targetPPM - (performance.now() - lastDropAt) - readLatencyMs;
+        if (lastDropAt && delay > 0) {
+          await sleep(delay);
+          if (!settings.enabled || token !== runId) return;
+          confirmed = await readState(cv, gl, rect, expected, settled);
+          if (!matchesLanding(confirmed, expected, settled)) confirmed = null;
+        }
+      }
+      if (!settings.enabled || token !== runId) return;
+      if (!confirmed || !sameGrid(confirmed.settled, settled)) {
+        landingRecovery = { expected, settled, result, action };
+        state.recoveries += 1;
+        state.status = 'unstable landing: soft-drop recovery';
+        console.warn('[Tetris Solo Bot] Unstable landing; keeping target and recovering with soft drop');
+        return;
+      }
+      current = confirmed;
+      if (!matchesLanding(current, expected, settled)) {
+        repairRoute(current);
+        return;
+      }
+      if (action.spin && current.active !== action.row) {
+        landingRecovery = { expected, settled, result, action };
+        state.status = 'confirming grounded spin with soft drop';
+        return;
+      }
+      expectLock(action, result);
+      lastDropAt = performance.now();
+      await doTap('hardDrop', token);
+      state.pieceMs = Math.round(performance.now() - state.pieceStart);
     } catch (err) {
-      state.status = 'error';
+      if (token !== runId || !settings.enabled) return;
+      settings.enabled = false;
+      state.running = false;
+      state.status = 'stopped: error';
       state.lastError = String(err && err.message ? err.message : err);
+      state.status = state.lastError;
+      console.error('[Tetris Solo Bot]', err);
     } finally {
-      state.tickMs = Math.round(performance.now() - started);
+      if (token === runId) state.tickMs = Math.round(performance.now() - started);
       busy = false;
     }
   };
@@ -1307,12 +1559,13 @@
       <div class="row"><span>lines</span><b id="tsb-lines">0</b></div>
       <div class="row"><span>t-spins</span><b id="tsb-spins">0</b></div>
       <div class="row"><span>stack / holes</span><b id="tsb-stack">0 / 0</b></div>
-      <div class="row"><span>misplaced</span><b id="tsb-miss">0</b></div>
+      <div class="row"><span>input waits / retries</span><b id="tsb-miss">0 / 0</b></div>
       <div class="row"><span>hold</span><b id="tsb-hold">–</b></div>
+      <div class="row"><span>hold skips</span><b id="tsb-hold-miss">0</b></div>
+      <div class="row"><span>verified replans</span><b id="tsb-replans">0</b></div>
       <div class="row"><span>board errors</span><b id="tsb-err">0</b></div>
       <div class="row"><span>read / tick</span><b id="tsb-perf">0 / 0 ms</b></div>
       <div class="row"><span>piece → drop</span><b id="tsb-pms">0 ms</b></div>
-      <div class="row"><span>orphan cells</span><b id="tsb-float">0</b></div>
       <div class="row"><span>pieces/min</span><b id="tsb-ppm">0</b></div>
       <button id="tsb-toggle">start (F2)</button>
       <button id="tsb-calibrate">calibrate playfield (F3)</button>
@@ -1332,12 +1585,13 @@
     panel.querySelector('#tsb-lines').textContent = String(s.lines);
     panel.querySelector('#tsb-spins').textContent = String(s.spins);
     panel.querySelector('#tsb-stack').textContent = `${s.height} / ${s.holes}`;
-    panel.querySelector('#tsb-miss').textContent = String(s.misses);
+    panel.querySelector('#tsb-miss').textContent = `${s.misses} / ${s.retries}`;
     panel.querySelector('#tsb-hold').textContent = s.hold || '–';
+    panel.querySelector('#tsb-hold-miss').textContent = String(s.holdMisses);
+    panel.querySelector('#tsb-replans').textContent = String(s.replans);
     panel.querySelector('#tsb-err').textContent = `${s.mismatches}${s.lastMismatch ? ` (${s.lastMismatch})` : ''}`;
     panel.querySelector('#tsb-perf').textContent = `${s.readMs} / ${s.tickMs} ms`;
     panel.querySelector('#tsb-pms').textContent = `${s.pieceMs} ms`;
-    panel.querySelector('#tsb-float').textContent = String(s.floating);
     panel.querySelector('#tsb-ppm').textContent = s.ppm.toFixed(1);
     const button = panel.querySelector('#tsb-toggle');
     button.textContent = settings.enabled ? 'stop (F2)' : 'start (F2)';
@@ -1346,12 +1600,38 @@
 
   function toggle() {
     settings.enabled = !settings.enabled;
-    save('enabled', settings.enabled);
+    state.running = settings.enabled;
+    runId += 1;
+    for (const action of pressed) {
+      const [code, keyCode] = KEYS[action];
+      fireKey(code, keyCode, keyFor(code), 'keyup');
+    }
+    pressed.clear();
+    planned = null;
+    execution = null;
+    pendingHold = null;
+    unconfirmedHold = null;
+    pendingPrediction = null;
+    landingRecovery = null;
+    lastDropAt = 0;
     if (settings.enabled) {
       state.startedAt = performance.now();
       state.pieces = 0;
       state.lines = 0;
+      state.spins = 0;
+      state.holds = 0;
+      state.misses = 0;
+      state.mismatches = 0;
+      state.lastMismatch = 0;
+      state.lastError = null;
+      state.lastInput = null;
+      state.recoveries = 0;
+      state.retries = 0;
+      state.holdMisses = 0;
+      state.replans = 0;
       state.hold = null;
+      state.holdAvailable = false;
+      state.seeded = false;
       state.status = 'starting';
     } else {
       state.status = 'stopped';
@@ -1383,6 +1663,7 @@
   }
 
   function startCalibration() {
+    if (settings.enabled) toggle();
     if (calibration) {
       calibration.remove();
       calibration = null;
@@ -1429,11 +1710,14 @@
       if (w > 40 && h > 80) {
         // Snap to the canvas coordinate space (the canvas may be offset/scaled).
         const cv = canvas();
-        const scaleX = cv ? cv.width / cv.clientWidth : 1;
-        const scaleY = cv ? cv.height / cv.clientHeight : 1;
-        const rect = { x: Math.round(x * scaleX), y: Math.round(y * scaleY), width: Math.round(w * scaleX), height: Math.round(h * scaleY) };
+        const bounds = cv && cv.getBoundingClientRect();
+        const scaleX = cv ? cv.width / bounds.width : 1;
+        const scaleY = cv ? cv.height / bounds.height : 1;
+        const rect = { x: Math.round((x - (bounds ? bounds.left : 0)) * scaleX), y: Math.round((y - (bounds ? bounds.top : 0)) * scaleY), width: Math.round(w * scaleX), height: Math.round(h * scaleY) };
         settings.rect = rect;
         save('rect', rect);
+        settings.rectSize = cv ? { width: cv.width, height: cv.height } : null;
+        save('rectSize', settings.rectSize);
         state.status = `calibrated ${rect.width}x${rect.height}`;
       }
       cleanup();
@@ -1515,7 +1799,8 @@
     }
     const piece = identifyPiece(board.ghost);
     const stripped = piece ? solid - (() => { let n = 0; const b = stripActivePiece(board.solid, piece); for (let i = 0; i < b.length; i += 1) if (b[i]) n += 1; return n; })() : 0;
-    return { solid, ghost, piece, stripped, rect, rows, hold: state.hold, holdRaw: state.holdRaw || null };
+    const holdPreview = await readHold(cv, gl, rect);
+    return { solid, ghost, piece, stripped, rect, rows, hold: state.hold, holdPreview, holdRaw: state.holdRaw || null };
   };
 
   window.__tetrisSoloBot = {
@@ -1524,7 +1809,8 @@
     toggle,
     probe,
     applyVisualSettings,
-    engine: { placements, chooseAction, evaluate, isTSpin, cellsFor, repRot, place, dropY, emptyBoard },
+    engine: { placements, chooseAction, finessePath, evaluate, isTSpin, cellsFor, repRot, place, dropY, emptyBoard, rotateState },
+    vision: { identifyPiece, stripActivePiece, activeRow, readStable, observeBoard },
     startCalibration,
     get rect() {
       return startRect();
