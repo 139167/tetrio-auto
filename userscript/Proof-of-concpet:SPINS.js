@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         TETR.IO Solo Bot
-// @namespace    https://github.com/139167/tetrio-auto
+// @namespace    https://github.com/139167/tetris-auto
 // @version      1.5.1
 // @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
@@ -43,7 +43,7 @@
     enabled: false,
     // Playfield box in canvas pixels. null = calibration required.
     rect: null,
-    // Measured from the live client with the default skin (see docs/tetrio-notes.md).
+    // Measured from the live client with the default skin (see docs/client-notes.md).
     palette: {
       1: [82, 206, 172], // I
       2: [102, 82, 206], // J
