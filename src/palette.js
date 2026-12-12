@@ -1,7 +1,7 @@
 /**
  * Colour palette used to classify board cells from screenshots.
  *
- * TETR.IO (and most web clients, including the bundled mock client) draw blocks
+ * The client (and most web clients, including the bundled mock client) draw blocks
  * as solid fills of a per-piece colour on a dark playfield. Cells are classified
  * by solving  observed = alpha * colour + (1 - alpha) * background  for every
  * palette entry and keeping the entry with the smallest residual. The recovered
@@ -9,7 +9,7 @@
  * (alpha ~= 0.25) and from an empty cell (alpha ~= 0).
  */
 
-/** Piece id -> RGB. Kept close to the default TETR.IO skin. */
+/** Piece id -> RGB. Kept close to the default skin. */
 export const DEFAULT_COLORS = Object.freeze({
   1: [0, 240, 240], // I  cyan
   2: [0, 0, 240], // J  blue

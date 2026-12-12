@@ -4,7 +4,7 @@
  */
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40, silent: 100 };
 
-export function createLogger({ level = 'info', prefix = 'tetrio-auto' } = {}) {
+export function createLogger({ level = 'info', prefix = 'tetris-auto' } = {}) {
   const threshold = LEVELS[level] ?? LEVELS.info;
 
   const emit = (name, stream, args) => {

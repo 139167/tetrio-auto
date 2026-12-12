@@ -1,7 +1,7 @@
 {
-  "name": "tetrio-auto",
+  "name": "tetris-auto",
   "version": "0.1.0",
-  "description": "Vision-driven browser-automation bot that plays TETR.IO solo/offline modes continuously (10x20 board reader + placement search AI + DAS/ARR input layer).",
+  "description": "Vision-driven browser-automation bot that plays web Tetris solo/endless modes continuously: canvas board reader, placement search with SRS kicks and spins, DAS/ARR input layer.",
   "type": "module",
   "license": "MIT",
   "author": "MMiter",
@@ -9,7 +9,7 @@
     "node": ">=18"
   },
   "bin": {
-    "tetrio-auto": "src/index.js"
+    "tetris-auto": "src/index.js"
   },
   "scripts": {
     "start": "node src/index.js play",

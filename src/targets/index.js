@@ -10,18 +10,18 @@
  *   holdPiece(page)       -> string | null     optional, enables the hold AI
  */
 import { mockTarget } from './mock.js';
-import { tetrioTarget } from './tetrio.js';
+import { tetrisTarget } from './tetris.js';
 
-export { mockTarget, tetrioTarget };
+export { mockTarget, tetrisTarget };
 
 export function getTarget(name) {
   switch ((name || 'mock').toLowerCase()) {
     case 'mock':
       return mockTarget;
-    case 'tetrio':
-    case 'tetr.io':
-      return tetrioTarget;
+    case 'tetris':
+    case 'client':
+      return tetrisTarget;
     default:
-      throw new Error(`unknown target "${name}" (expected "mock" or "tetrio")`);
+      throw new Error(`unknown target "${name}" (expected "mock" or "tetris")`);
   }
 }

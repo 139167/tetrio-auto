@@ -1,5 +1,5 @@
 /**
- * TETR.IO web client adapter.
+ * The client web client adapter.
  *
  * Kept deliberately config-driven: the client is a closed-source canvas app, so
  * the playfield box, the screen-state selectors and the "next game" gesture are
@@ -48,7 +48,7 @@ async function findPlayfield(page, config) {
   if (!box) {
     throw new Error(
       'no playfield canvas found. Open the game to the playfield, then run ' +
-        '`node src/index.js probe --target tetrio` and set target.canvasSelector ' +
+        '`node src/index.js probe --target tetris` and set target.canvasSelector ' +
         'or target.rect in config/local.json.',
     );
   }
@@ -103,8 +103,8 @@ async function clickAll(page, selectors, delayMs = 1_200) {
   }
 }
 
-export const tetrioTarget = {
-  name: 'tetrio',
+export const tetrisTarget = {
+  name: 'tetris',
 
   async attach(page, config) {
     const url = config.target.url || 'https://tetr.io/';
@@ -197,4 +197,4 @@ export const tetrioTarget = {
   },
 };
 
-export const TETRIO_HELP = path.join(here, '..', '..', 'config', 'tetrio.example.json');
+export const CLIENT_HELP = path.join(here, '..', '..', 'config', 'example.json');

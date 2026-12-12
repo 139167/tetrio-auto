@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         TETR.IO Solo Bot
-// @namespace    https://github.com/139167/tetrio-auto
+// @name         Tetris Solo Bot
+// @namespace    https://github.com/139167/tetris-auto
 // @version      1.4.1
-// @description  Plays TETR.IO solo modes (ZEN / 40 LINES / BLITZ) from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
+// @description  Plays endless / line-race solo modes from inside the page: reads the playfield with WebGL readPixels, plans a placement, sends keyboard input.
 // @author       MMiter
 // @match        https://tetr.io/*
 // @run-at       document-start
@@ -12,7 +12,7 @@
 /*
  * How it works
  * ------------
- * 1. TETR.IO renders the playfield into the `#pixi` WebGL canvas. The WebGL
+ * 1. The client renders the playfield into the `#pixi` WebGL canvas. The WebGL
  *    context can be re-obtained from the canvas (`getContext` returns the very
  *    context PIXI created), so the board can be read with `gl.readPixels()`.
  *    Reading works only inside a `requestAnimationFrame` callback, because the
@@ -23,7 +23,7 @@
  * 3. The ghost is a silhouette of the falling piece, so its *shape* identifies
  *    the piece and its column. The AI enumerates every rotation × column, drops
  *    the piece, clears lines and scores the board (Dellacherie heuristics).
- * 4. Input is synthesised as KeyboardEvents. TETR.IO reads the legacy
+ * 4. Input is synthesised as KeyboardEvents. The client reads the legacy
  *    `event.keyCode`, which is 0 on synthetic events, so it is defined
  *    explicitly on the event object before dispatch.
  *
@@ -31,19 +31,19 @@
  *           F4 = reset statistics
  */
 
-(function tetrioSoloBot() {
+(function tetrisSoloBot() {
   'use strict';
 
-  if (window.__tetrioSoloBot) return;
+  if (window.__tetrisSoloBot) return;
 
   // ---------------------------------------------------------------- settings
-  const LS = 'tetrioSoloBot:';
+  const LS = 'tetrisSoloBot:';
 
   const DEFAULTS = {
     enabled: false,
     // Playfield box in CSS pixels. null = auto-detect from the canvas layout.
     rect: null,
-    // Measured from the live client with the default skin (see docs/tetrio-notes.md).
+    // Measured from the live client with the default skin (see docs/client-notes.md).
     palette: {
       1: [82, 206, 172], // I
       2: [102, 82, 206], // J
@@ -58,7 +58,7 @@
     solidMin: 0.55,
     ghostMin: 0.08,
     maxResidual: 30,
-    // TETR.IO draws the ghost as a hollow outline, so a cell's centre is empty
+    // The client draws the ghost as a hollow outline, so a cell's centre is empty
     // and only its border is lit. 'outline' looks at the cell ring, 'alpha' at
     // the centre (for clients that fill the ghost, like the bundled mock).
     ghostMode: 'outline',
@@ -293,7 +293,7 @@
 
   /**
    * Classic 3-corner rule: three of the four corners around the T's 3x3 box are
-   * occupied (walls and floor count). TETR.IO requires this *and* a rotation as
+   * occupied (walls and floor count). The client requires this *and* a rotation as
    * the last successful movement, which the executor guarantees by rotating
    * last for spin placements.
    */
@@ -329,7 +329,7 @@
   // ----------------------------------------------------------- rotation system
   // SRS kicks, offsets in (x, y) with y pointing *up* (the wiki convention);
   // the board uses y down, so the y component is negated when applied.
-  // TETR.IO's default is SRS+ : JLSTZ kicks are plain SRS, the I piece gets its
+  // The default is SRS+ : JLSTZ kicks are plain SRS, the I piece gets its
   // own symmetric table.
   const KICKS_JLSTZ = {
     '0>1': [[0, 0], [-1, 0], [-1, 1], [0, -2], [-1, -2]],
@@ -442,7 +442,7 @@
       const cells = cellsFor(name, landing.rot);
       if (collides(board, cells, landing.col, landing.row)) continue;
       const result = place(board, cells, landing.col, landing.row, id);
-      // TETR.IO counts a spin only if the last movement was a rotation *and* the
+      // The client counts a spin only if the last movement was a rotation *and* the
       // three-corner rule holds at the final position.
       const spin = name === 'T' && landing.lastRotate && isTSpin(board, cells, landing.col, landing.row);
       const pieceHeight = Math.max(...cells.map((c) => c[1])) + 1;
@@ -688,7 +688,7 @@
   // ------------------------------------------------------------------- input
   const fireKey = (code, keyCode, key, type) => {
     const event = new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true, composed: true });
-    // TETR.IO reads the legacy keyCode; synthetic events report 0 unless we force it.
+    // The client reads the legacy keyCode; synthetic events report 0 unless we force it.
     Object.defineProperty(event, 'keyCode', { get: () => keyCode });
     Object.defineProperty(event, 'which', { get: () => keyCode });
     document.body.dispatchEvent(event);
@@ -785,7 +785,7 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  /** One key press. TETR.IO needs keyCode/which faked on synthetic events. */
+  /** One key press. The client needs keyCode/which faked on synthetic events. */
   const doTap = (action) =>
     new Promise((resolve) => {
       const [code, keyCode] = KEYS[action];
@@ -1301,7 +1301,7 @@
     panel = document.createElement('div');
     panel.id = 'tsb-panel';
     panel.innerHTML = `
-      <h1>TETR.IO SOLO BOT</h1>
+      <h1>TETRIS SOLO BOT</h1>
       <div class="row"><span>status</span><b id="tsb-status">idle</b></div>
       <div class="row"><span>pieces</span><b id="tsb-pieces">0</b></div>
       <div class="row"><span>lines</span><b id="tsb-lines">0</b></div>
@@ -1362,7 +1362,7 @@
   /**
    * The bot reads the board with pixels, so the client must render it plainly:
    * opaque board, no grid lines (they are as bright as the ghost outline), and a
-   * strong ghost. These are TETR.IO's own CONFIG sliders.
+   * strong ghost. These are the game's own CONFIG sliders.
    */
   function applyVisualSettings() {
     const set = (id, value) => {
@@ -1518,7 +1518,7 @@
     return { solid, ghost, piece, stripped, rect, rows, hold: state.hold, holdRaw: state.holdRaw || null };
   };
 
-  window.__tetrioSoloBot = {
+  window.__tetrisSoloBot = {
     settings,
     stats,
     toggle,

@@ -3,8 +3,8 @@
  * CLI.
  *
  *   node src/index.js play            # play the mock client (bundled)
- *   node src/index.js play --target tetrio
- *   node src/index.js probe --target tetrio
+ *   node src/index.js play --target tetris
+ *   node src/index.js probe --target tetris
  *   node src/index.js selfcheck       # no browser needed
  */
 import fs from 'node:fs';
@@ -183,7 +183,7 @@ async function main() {
 }
 
 function printHelp() {
-  console.log(`tetrio-auto
+  console.log(`tetris-auto
 
 Usage:
   node src/index.js <command> [flags]
@@ -194,7 +194,7 @@ Commands:
   selfcheck   verify vision + AI without a browser.
 
 Flags:
-  --target <mock|tetrio>   which client adapter to use (default: mock)
+  --target <mock|tetris>   which client adapter to use (default: mock)
   --url <url>              page to open
   --canvas <selector>      CSS selector of the playfield canvas
   --rect x,y,w,h           explicit playfield box in CSS pixels

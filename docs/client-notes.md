@@ -1,17 +1,17 @@
-# Driving the real TETR.IO client — field notes
+# Web client — field notes
 
-These are measurements taken against the live `tetr.io` web client (1280×900
+These are measurements taken against the live client (1280×900
 window, default skin, ZEN mode) on macOS with Microsoft Edge. They are what the
-`tetrio` target needs in order to see the board.
+`tetris` target needs in order to see the board.
 
 ## Login flow (DOM ids)
 
-The home page is a marketing page with a small panel; the client mounts after the
+The home page is a marketing page with a small panel; the game mounts after the
 panel is answered.
 
 | step | selector | what it is |
 | --- | --- | --- |
-| 1 | `#entry_username` | guest username box ("WELCOME TO TETR.IO") |
+| 1 | `#entry_username` | guest username box ("WELCOME TO …") |
 | 2 | `#return_button` | "IS THIS YOU? <name>" → **JOIN** (session already stored) |
 | 3 | `#login_password` | password field, appears after submitting a username that has one |
 | 4 | `#play_solo` | HOME → SOLO |
@@ -34,7 +34,7 @@ gone, not click once.
 
 ## Browser flags (important)
 
-Anticipated throttling makes the client look broken: the countdown crawls, the
+Anticipated throttling makes the game look broken: the countdown crawls, the
 board stops drawing, and input seems ignored. Launch Edge/Chrome with:
 
 ```
@@ -44,7 +44,7 @@ board stops drawing, and input seems ignored. Launch Edge/Chrome with:
 --disable-features=CalculateNativeWinOcclusion
 ```
 
-These are already in `config/tetrio.example.json` → `browser.args`.
+These are already in `config/example.json` → `browser.args`.
 
 ## Playfield geometry (1280×900 window, default zoom)
 

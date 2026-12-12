@@ -2,7 +2,7 @@
  * Input layer: translates a target (rotation, column) into keyboard actions and
  * drives the page through CDP. Every tap is a real keydown/keyup pair, which is
  * what canvas games listen for — synthesised `element.dispatchEvent` events do
- * not carry `isTrusted` and are ignored by TETR.IO's input handler.
+ * not carry `isTrusted` and are ignored by the client's input handler.
  */
 export const DEFAULT_KEYS = Object.freeze({
   left: 'ArrowLeft',

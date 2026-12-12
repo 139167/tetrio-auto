@@ -25,7 +25,7 @@ function random() {
 }
 
 function loadEngine() {
-  const code = fs.readFileSync('userscript/tetrio-solo-bot.user.js', 'utf8');
+  const code = fs.readFileSync('userscript/tetris-solo-bot.user.js', 'utf8');
   const el = () => ({
     style: {},
     classList: { toggle() {}, add() {}, remove() {} },
@@ -72,7 +72,7 @@ function loadEngine() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox);
-  return sandbox.__tetrioSoloBot.engine;
+  return sandbox.__tetrisSoloBot.engine;
 }
 
 const engine = loadEngine();

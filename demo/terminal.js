@@ -168,7 +168,7 @@ function render(state) {
   }
 
   const linesOut = [];
-  linesOut.push(`${BOLD}${CYAN}TETR.IO BOT${RESET} ${DIM}engine demo${RESET}  ${DIM}scenario:${RESET} ${BOLD}${scenario.name}${RESET}`);
+  linesOut.push(`${BOLD}${CYAN}TETRIS BOT${RESET} ${DIM}engine demo${RESET}  ${DIM}scenario:${RESET} ${BOLD}${scenario.name}${RESET}`);
   linesOut.push(`${DIM}${scenario.note}${RESET}`);
   linesOut.push('');
 

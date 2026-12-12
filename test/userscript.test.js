@@ -26,7 +26,7 @@ function fakeElement() {
 }
 
 function loadEngine() {
-  const code = fs.readFileSync('userscript/tetrio-solo-bot.user.js', 'utf8');
+  const code = fs.readFileSync('userscript/tetris-solo-bot.user.js', 'utf8');
   const storage = new Map();
   const sandbox = {
     document: {
@@ -65,8 +65,8 @@ function loadEngine() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox);
-  if (!sandbox.__tetrioSoloBot) throw new Error('userscript did not expose its API');
-  return sandbox.__tetrioSoloBot.engine;
+  if (!sandbox.__tetrisSoloBot) throw new Error('userscript did not expose its API');
+  return sandbox.__tetrisSoloBot.engine;
 }
 
 const engine = loadEngine();
